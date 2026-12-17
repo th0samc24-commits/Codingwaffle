@@ -3,6 +3,7 @@
     python -m memebot scan          # one scan: show what passes / fails the filters, no trading
     python -m memebot report        # today's results, recent trades and what the learner has learned
     python -m memebot sell-all      # emergency: close every open position now
+    python -m memebot telegram-test # find your chat id / send a test alert
 """
 from __future__ import annotations
 
@@ -18,11 +19,12 @@ from .db import DB
 from .executor import LiveExecutor, PaperExecutor
 from .filters import features, hard_filter
 from .jupiter import JupiterClient
+from .notify import Notifier, find_chat_id
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="memebot")
-    ap.add_argument("command", choices=["run", "scan", "report", "sell-all"])
+    ap.add_argument("command", choices=["run", "scan", "report", "sell-all", "telegram-test"])
     ap.add_argument("--env", default=".env")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
@@ -31,11 +33,14 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
     cfg = Config.from_env(args.env)
+    if args.command == "telegram-test":
+        return telegram_test(cfg)
     client = JupiterClient(cfg.jupiter_base_url, cfg.jupiter_api_key,
                            requests_per_second=cfg.jupiter_requests_per_second)
     db = DB(cfg.db_path)
     ex = PaperExecutor(client, db, cfg) if cfg.dry_run else LiveExecutor(client, cfg.wallet_private_key)
-    bot = Bot(cfg, client, db, ex)
+    notifier = Notifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
+    bot = Bot(cfg, client, db, ex, notifier)
 
     if args.command == "run":
         if not cfg.dry_run:
@@ -43,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             bot.run()
         except KeyboardInterrupt:
+            notifier.send(f"⏹ Bot stopped by you. Open positions: {len(db.open_trades())}")
             print("\nstopped. open positions are kept and will be managed on next start "
                   "(or run `python -m memebot sell-all`).")
     elif args.command == "scan":
@@ -69,7 +75,29 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "sell-all":
         bot.manage_positions(force_reason="manual_sell_all")
         print(bot.report())
+        notifier.send(f"🧯 Manual sell-all done.\n{bot.report()}")
+    notifier.close()
     client.close()
+    return 0
+
+
+def telegram_test(cfg: Config) -> int:
+    if not cfg.telegram_bot_token:
+        print("Set TELEGRAM_BOT_TOKEN in .env first (create a bot with @BotFather in Telegram).")
+        return 1
+    if not cfg.telegram_chat_id:
+        chats = find_chat_id(cfg.telegram_bot_token)
+        if not chats:
+            print("No messages found. Open your bot in Telegram, press Start / send it 'hi', then run this again.")
+            return 1
+        for cid, name in chats:
+            print(f"chat id {cid}  ({name})")
+        print("Put that number in .env as TELEGRAM_CHAT_ID=..., then run this again to send a test alert.")
+        return 0
+    n = Notifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
+    n.send("✅ memebot alerts are working.")
+    n.close()
+    print("Test alert sent - check Telegram.")
     return 0
 
 

@@ -52,9 +52,22 @@ python -m memebot scan       # one scan: what passes/fails and why (no trading)
 python -m memebot run        # run the bot (paper mode unless DRY_RUN=false)
 python -m memebot report     # today's P&L, last trades, what the learner has learned
 python -m memebot sell-all   # emergency: close every open position now
+python -m memebot telegram-test  # set up / test Telegram alerts
 ```
 
 To go live, set `DRY_RUN=false` and `WALLET_PRIVATE_KEY=` (base58 export from Phantom/Solflare, or a solana-keygen JSON array) in `.env`, then fund that wallet with SOL. Swaps go through Jupiter Ultra (`/ultra/v1/order` → sign locally → `/ultra/v1/execute`), so you don't need an RPC node. Your key never leaves the machine; only signed transactions are sent.
+
+## Telegram alerts (works great from iPhone)
+
+The bot can message you on Telegram when it buys, takes profit, exits (win, loss or rug), fails to sell, hits the daily target or loss limit, or errors, and sends a P&L summary every hour.
+
+1. In Telegram, search **@BotFather**, send `/newbot`, pick a name, and copy the token it gives you.
+2. Put it in `.env` as `TELEGRAM_BOT_TOKEN=...`.
+3. Open your new bot in Telegram and press **Start**.
+4. Run `python -m memebot telegram-test`. It prints your chat id. Put that in `.env` as `TELEGRAM_CHAT_ID=...`.
+5. Run `python -m memebot telegram-test` again. You should get "✅ memebot alerts are working."
+
+Keep the bot token private: anyone who has it can send messages as your bot.
 
 **Rate limits.** The free `lite-api.jup.ag` allows roughly 1 request a second, which limits how many tokens the bot can check and how often. To trade more actively, get an API key at portal.jup.ag, then set `JUPITER_BASE_URL=https://api.jup.ag`, `JUPITER_API_KEY=…`, and raise `JUPITER_REQUESTS_PER_SECOND`.
 

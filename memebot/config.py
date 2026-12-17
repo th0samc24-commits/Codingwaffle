@@ -29,6 +29,10 @@ class Config:
     jupiter_api_key: str = ""
     jupiter_requests_per_second: float = 0.9
 
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_report_minutes: float = 60.0
+
     gbp_per_usd: float = 0.79
     daily_profit_target_gbp: float = 1000.0
     daily_max_loss_gbp: float = 100.0

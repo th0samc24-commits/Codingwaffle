@@ -10,6 +10,7 @@ from .executor import BaseExecutor, SwapFailed
 from .filters import features, hard_filter
 from .jupiter import JupiterClient, JupiterError
 from .learner import Learner, bucket_keys
+from .notify import Notifier
 from .risk import Risk
 from .scanner import Scanner, Token
 
@@ -20,8 +21,10 @@ MAX_QUOTE_FAILURES = 3
 
 
 class Bot:
-    def __init__(self, cfg: Config, client: JupiterClient, db: DB, executor: BaseExecutor):
+    def __init__(self, cfg: Config, client: JupiterClient, db: DB, executor: BaseExecutor,
+                 notifier: Notifier | None = None):
         self.cfg, self.client, self.db, self.ex = cfg, client, db, executor
+        self.notify = notifier or Notifier()
         self.scanner = Scanner(client, cfg)
         self.learner = Learner(db)
         self.risk = Risk(cfg, db, client, paper=executor.paper)
@@ -109,6 +112,9 @@ class Bot:
             )
             log.info("BUY  %-10s %-6s score=%.2f size=%.3f SOL mcap=$%s liq=$%s %s",
                      t.symbol, t.stage, score, sol_in, f"{t.mcap:,.0f}", f"{t.liquidity:,.0f}", detail)
+            self.notify.send(f"🟢 BUY {t.symbol} ({t.stage})\n{sol_in:.3f} SOL · score {score:.2f}\n"
+                             f"mcap ${t.mcap:,.0f} · liq ${t.liquidity:,.0f}\n"
+                             f"https://jup.ag/tokens/{t.mint}")
 
     # ------------------------------------------------------------------ exits
     def _sell(self, trade, amount: int, reason: str, final: bool) -> bool:
@@ -123,6 +129,7 @@ class Bot:
             fill = self.ex.sell(trade["mint"], amount)
         except (SwapFailed, JupiterError) as e:
             log.error("SELL %s failed: %s", trade["symbol"], e)
+            self.notify.send(f"⚠️ SELL FAILED {trade['symbol']} ({reason}): {str(e)[:200]}\nWill keep retrying.")
             return False
         sol_out = trade["sol_out"] + fill.out_amount / LAMPORTS_PER_SOL
         sigs = json.loads(trade["sell_sigs"] or "[]") + [fill.signature]
@@ -133,6 +140,8 @@ class Bot:
                         sol_out, reason, rugged=False)
         else:
             log.info("SELL %-10s partial (%s) +%.4f SOL", trade["symbol"], reason, fill.out_amount / LAMPORTS_PER_SOL)
+            self.notify.send(f"💰 TOOK PROFIT {trade['symbol']}: sold part for "
+                             f"{fill.out_amount / LAMPORTS_PER_SOL:.4f} SOL, trailing the rest")
         return True
 
     def _close(self, trade, sol_out: float, reason: str, rugged: bool) -> None:
@@ -147,6 +156,10 @@ class Bot:
         self.quote_failures.pop(trade["id"], None)
         log.info("EXIT %-10s %-14s pnl=%+.4f SOL (%+.1f%%) £%s", trade["symbol"], reason, pnl_sol, pnl_pct,
                  f"{pnl_gbp:+,.2f}" if pnl_gbp is not None else "?")
+        icon = "☠️" if rugged else ("✅" if pnl_sol > 0 else "🔴")
+        gbp = f"£{pnl_gbp:+,.2f}" if pnl_gbp is not None else "£?"
+        self.notify.send(f"{icon} EXIT {trade['symbol']} ({reason})\n{pnl_pct:+.1f}% · {pnl_sol:+.4f} SOL · {gbp}"
+                         + ("\nToken and dev blacklisted." if rugged or pnl_pct <= -50 else ""))
         self.learner.record_outcome(trade, pnl_pct, rugged)
 
     def manage_positions(self, force_reason: str | None = None) -> float:
@@ -205,6 +218,7 @@ class Bot:
     def tick(self, do_scan: bool) -> None:
         if self.halted_reason and day_start_ts() > self.halted_day:
             log.info("new day - resuming trading")
+            self.notify.send("🌅 New day - trading resumed.")
             self.halted_reason = None
         unrealised = self.manage_positions()
         reason = self.risk.day_status(unrealised)
@@ -213,24 +227,40 @@ class Bot:
             log.warning("STOPPING FOR TODAY: %s - closing all positions", reason)
             self.manage_positions(force_reason="day_stop")
             log.info(self.report())
+            self.notify.send(f"🛑 STOPPED FOR TODAY: {reason}\nAll positions closed. Resumes 00:00 UTC.\n\n{self.report()}")
         if do_scan and not self.halted_reason:
             self.try_enter()
 
     def run(self) -> None:
         log.info("starting in %s mode", "PAPER" if self.ex.paper else "LIVE")
+        self.notify.send(f"🤖 Bot started ({'PAPER' if self.ex.paper else 'LIVE - real money'})\n{self.report()}")
         last_scan = last_report = 0.0
+        last_tg_report = time.time()
+        errors_in_a_row = 0
         while True:
             now = time.time()
             do_scan = now - last_scan >= self.cfg.scan_interval_seconds
             try:
                 self.tick(do_scan)
+                errors_in_a_row = 0
             except JupiterError as e:
                 log.warning("tick error: %s", e)
-            except Exception:
+                errors_in_a_row += 1
+            except Exception as e:
                 log.exception("unexpected error")
+                errors_in_a_row += 1
+                self.notify.send(f"❗ Bot error: {type(e).__name__}: {str(e)[:300]}")
+            if errors_in_a_row == 10:
+                self.notify.send("❗ 10 errors in a row - Jupiter may be down or rate limiting. Still trying.")
             if do_scan:
                 last_scan = now
             if now - last_report >= 300:
                 log.info(self.report())
                 last_report = now
+            if self.cfg.telegram_report_minutes > 0 and now - last_tg_report >= self.cfg.telegram_report_minutes * 60:
+                try:
+                    self.notify.send(f"📊 {self.report()}")
+                except JupiterError:
+                    pass
+                last_tg_report = now
             time.sleep(self.cfg.position_check_seconds)

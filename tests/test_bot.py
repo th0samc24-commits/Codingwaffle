@@ -177,3 +177,34 @@ def test_wallet_signing_roundtrip():
     signed = VersionedTransaction.from_bytes(base64.b64decode(
         sign_transaction_b64(base64.b64encode(bytes(unsigned)).decode(), kp)))
     assert signed.verify_with_results() == [True]
+
+
+class FakeNotifier:
+    def __init__(self): self.msgs = []
+    def send(self, text): self.msgs.append(text)
+
+
+def test_telegram_alerts_on_buy_exit_and_day_stop(tmp_path):
+    from memebot.notify import Notifier
+    assert Notifier().enabled is False and Notifier("tok", "").enabled is False   # off unless configured
+    bot, fake, db = make(tmp_path, [raw_token("x")], daily_profit_target_gbp=5, take_profit_sell_fraction=1.0)
+    bot.notify = n = FakeNotifier()
+    bot.tick(do_scan=True)
+    fake.price["x"] *= 2
+    bot.tick(do_scan=True)
+    text = "\n".join(n.msgs)
+    assert "BUY X" in text and "EXIT X" in text and "STOPPED FOR TODAY" in text
+    assert "jup.ag/tokens/x" in text
+
+
+def test_notifier_posts_to_telegram(monkeypatch):
+    import httpx
+    from memebot.notify import Notifier
+    sent = []
+    monkeypatch.setattr(httpx.Client, "post",
+                        lambda self, url, json: sent.append((url, json)) or httpx.Response(200, json={"ok": True}))
+    n = Notifier("123:ABC", "999")
+    n.send("hello")
+    n.close()
+    assert sent == [("https://api.telegram.org/bot123:ABC/sendMessage",
+                     {"chat_id": "999", "text": "hello", "disable_web_page_preview": True})]
