@@ -84,6 +84,37 @@ python -m memebot telegram-test  # set up / test Telegram alerts
 
 To go live, set `DRY_RUN=false` and `WALLET_PRIVATE_KEY=` (base58 export from Phantom/Solflare, or a solana-keygen JSON array) in `.env`, then fund that wallet with SOL. Swaps go through Jupiter Ultra (`/ultra/v1/order` → sign locally → `/ultra/v1/execute`), so you don't need an RPC node. Your key never leaves the machine; only signed transactions are sent.
 
+## Run it 24/7 and control it from your phone
+
+**1. Get a small always-on server** (about £4–6/month: Hetzner CX22, DigitalOcean Basic, Vultr). Choose Ubuntu 24.04.
+
+**2. Connect from your iPhone** with the free **Termius** app (host = the server's IP, user = root, password from the provider's email). Then run:
+
+```bash
+git clone https://github.com/th0samc24-commits/Codingwaffle.git
+cd Codingwaffle && git checkout claude/epic-cori-ovxvfs
+bash deploy/install.sh        # installs everything, starts the bot as a service (paper mode)
+nano .env                     # add your Telegram token/chat id (see below); Ctrl+O, Enter, Ctrl+X to save
+sudo systemctl restart memebot
+```
+
+It restarts by itself after crashes and reboots, and picks up its open positions again from `memebot.db`.
+
+**3. Control it from Telegram.** Commands appear in the chat's menu button:
+
+| Command | What it does |
+|---|---|
+| `/status` | Today's P&L, balance, open positions, paused or not |
+| `/positions` | Each open position with live P&L |
+| `/trades` | Last 10 closed trades |
+| `/pause` / `/resume` | Stop / start opening new trades (open ones are still managed) |
+| `/sellall` | Asks for `/sellall confirm`, then sells everything and pauses |
+| `/settings` | Current key settings |
+| `/set trade_size_sol 0.05` | Change a setting live; saved across restarts |
+| `/learner` | What the model has learned |
+
+Only messages from your own `TELEGRAM_CHAT_ID` are obeyed; anyone else who finds your bot is ignored. For safety, `DRY_RUN` and the wallet **can't** be changed from Telegram, and the daily loss limit can't be switched off.
+
 ## Telegram alerts (works great from iPhone)
 
 The bot can message you on Telegram when it buys, takes profit, exits (win, loss or rug), fails to sell, hits the daily target or loss limit, or errors, and sends a P&L summary every hour.

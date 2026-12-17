@@ -56,6 +56,9 @@ def main(argv: list[str] | None = None) -> int:
     ex = PaperExecutor(client, db, cfg) if cfg.dry_run else LiveExecutor(client, cfg.wallet_private_key)
     notifier = Notifier(cfg.telegram_bot_token, cfg.telegram_chat_id)
     bot = Bot(cfg, client, db, ex, notifier)
+    if args.command == "run":
+        from .notify import TelegramControl
+        bot.control = TelegramControl(cfg.telegram_bot_token, cfg.telegram_chat_id)
 
     if args.command == "run":
         if not cfg.dry_run:

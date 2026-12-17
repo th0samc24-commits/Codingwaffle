@@ -24,6 +24,7 @@ log = logging.getLogger("recorder")
 SNAPSHOT_EVERY_S = 120
 TRACK_MINUTES = 70
 COST_PROBE_SOL = 0.1
+RANDOM_COST_PROBES_PER_CYCLE = 3   # also measure costs on random tokens, to learn what drives fees
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -66,10 +67,14 @@ class Recorder:
     def snapshot(self) -> int:
         now = time.time()
         n = 0
+        probes = 0
+        import random
         for t in self.scanner.scan():
             if not basic_safe(t) or now - self.last_snap.get(t.mint, 0) < SNAPSHOT_EVERY_S:
                 continue
-            rt = self.roundtrip_pct(t.mint) if not hard_filter(t, self.cfg) else None
+            probe = not hard_filter(t, self.cfg) or (probes < RANDOM_COST_PROBES_PER_CYCLE and random.random() < 0.15)
+            rt = self.roundtrip_pct(t.mint) if probe else None
+            probes += probe
             tok = {k: v for k, v in asdict(t).items() if k != "raw"}
             self.conn.execute(
                 "INSERT INTO snapshots(at,mint,symbol,stage,launchpad,dev,usd_price,token,features,roundtrip_pct)"

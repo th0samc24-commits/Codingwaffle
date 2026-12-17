@@ -73,6 +73,7 @@ class Token:
     net_buyers_5m: int
     price_change_5m: float
     price_change_1h: float
+    graduated_minutes: float | None = None   # minutes since it left the bonding curve
     raw: dict = field(repr=False, default_factory=dict)
 
     @property
@@ -102,6 +103,8 @@ class Token:
             stage = "new"
         created = _parse_time((d.get("firstPool") or {}).get("createdAt")) or _parse_time(d.get("createdAt"))
         age = (now - created).total_seconds() / 60 if created else None
+        grad_at = _parse_time(d.get("graduatedAt"))
+        grad_min = (now - grad_at).total_seconds() / 60 if grad_at else None
         return cls(
             mint=d["id"],
             symbol=d.get("symbol") or "?",
@@ -128,6 +131,7 @@ class Token:
             net_buyers_5m=int(_f(s5.get("numNetBuyers"))),
             price_change_5m=_f(s5.get("priceChange")),
             price_change_1h=_f(s1h.get("priceChange")),
+            graduated_minutes=grad_min,
             raw=d,
         )
 

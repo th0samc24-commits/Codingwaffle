@@ -236,3 +236,45 @@ def test_chase_filter_and_ev_gate(tmp_path):
     bot, fake, db = make(tmp_path, [raw_token("q")], min_expected_pnl_pct=50)   # nothing expected to make 50%
     bot.tick(do_scan=True)
     assert not db.open_trades()
+
+
+def test_phone_commands(tmp_path):
+    bot, fake, db = make(tmp_path, [raw_token("cmd")])
+    bot.tick(do_scan=True)
+    assert "CMD" in bot.handle_command("positions", [])
+    assert "Usage" in bot.handle_command("set", ["dry_run", "false"])          # can't flip to live from phone
+    assert "Rejected" in bot.handle_command("set", ["daily_max_loss_gbp", "0"])  # loss limit stays mandatory
+    assert "→ 0.05" in bot.handle_command("set", ["trade_size_sol", "0.05"])
+    assert Bot(bot.cfg, fake, db, bot.ex).cfg.trade_size_sol == 0.05            # survives restart
+    assert "confirm" in bot.handle_command("sellall", [])                         # asks first
+    assert db.open_trades()
+    bot.handle_command("sellall", ["confirm"])
+    assert not db.open_trades() and bot.paused
+    bot.tick(do_scan=True)
+    assert not db.open_trades()                                                   # paused: no new buys
+    bot.handle_command("resume", [])
+    assert not bot.paused
+
+
+def test_control_ignores_strangers(monkeypatch):
+    import time as _t
+    import httpx
+    from memebot.notify import TelegramControl
+    assert not TelegramControl("", "").enabled
+    batches = [[], [{"update_id": 5, "message": {"chat": {"id": 666}, "text": "/sellall confirm"}},
+                    {"update_id": 6, "message": {"chat": {"id": 42}, "text": "/set trade_size_sol 0.2"}}]]
+
+    def fake_get(self, url, params=None):
+        if batches:
+            return httpx.Response(200, json={"result": batches.pop(0)})
+        _t.sleep(0.05)
+        return httpx.Response(200, json={"result": []})
+    monkeypatch.setattr(httpx.Client, "get", fake_get)
+    monkeypatch.setattr(httpx.Client, "post", lambda self, url, json=None: httpx.Response(200, json={}))
+    c = TelegramControl("tok", "42")
+    for _ in range(50):
+        _t.sleep(0.02)
+        got = c.pending()
+        if got:
+            break
+    assert got == [("set", ["trade_size_sol", "0.2"])]      # the stranger's /sellall was dropped

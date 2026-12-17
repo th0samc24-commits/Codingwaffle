@@ -10,13 +10,20 @@ from .executor import BaseExecutor, SwapFailed
 from .filters import features, hard_filter
 from .jupiter import JupiterClient, JupiterError
 from .learner import Learner, bucket_keys
-from .notify import Notifier
+from .notify import COMMANDS, Notifier, TelegramControl
 from .risk import Risk
 from .scanner import Scanner, Token
 
 log = logging.getLogger("memebot")
 
 REENTRY_COOLDOWN_S = 6 * 3600
+# settings that can be changed from Telegram with /set (never DRY_RUN or the wallet)
+SETTABLE = {
+    "trade_size_sol": float, "max_open_positions": int, "max_trades_per_day": int,
+    "stop_loss_pct": float, "take_profit_pct": float, "take_profit_sell_fraction": float,
+    "trailing_stop_pct": float, "max_hold_minutes": float, "min_expected_pnl_pct": float,
+    "daily_profit_target_gbp": float, "daily_max_loss_gbp": float,
+}
 MAX_QUOTE_FAILURES = 3
 
 
@@ -25,6 +32,10 @@ class Bot:
                  notifier: Notifier | None = None):
         self.cfg, self.client, self.db, self.ex = cfg, client, db, executor
         self.notify = notifier or Notifier()
+        self.control: TelegramControl | None = None
+        for k, v in (db.get("overrides") or {}).items():   # settings changed from the phone survive restarts
+            if k in SETTABLE:
+                setattr(cfg, k, SETTABLE[k](v))
         self.scanner = Scanner(client, cfg)
         self.learner = Learner(db)
         self.risk = Risk(cfg, db, client, paper=executor.paper)
@@ -83,7 +94,13 @@ class Bot:
             return False, f"round-trip loss {roundtrip:.1f}% (possible honeypot / tax / thin pool)"
         return True, f"impact {impact:.1f}% roundtrip {roundtrip:.1f}%"
 
+    @property
+    def paused(self) -> bool:
+        return bool(self.db.get("paused", False))
+
     def try_enter(self) -> None:
+        if self.paused:
+            return
         open_count = len(self.db.open_trades())
         balance = self.ex.sol_balance()
         ok, why = self.risk.can_open(open_count, balance)
@@ -92,6 +109,8 @@ class Bot:
             return
         for score, t, f in self.find_entries()[: self.cfg.max_candidates_per_scan]:
             self._keep_positions_fresh()
+            if self.paused:
+                break
             ok, why = self.risk.can_open(len(self.db.open_trades()), self.ex.sol_balance())
             if not ok:
                 break
@@ -127,6 +146,7 @@ class Bot:
         """Scans can take a while on a rate-limited API; never let open positions go unwatched."""
         if self.db.open_trades() and time.time() - self._last_manage >= self.cfg.position_check_seconds:
             self.manage_positions()
+        self.process_commands()
 
     def _sell(self, trade, amount: int, reason: str, final: bool) -> bool:
         if not self.ex.paper:
@@ -240,6 +260,101 @@ class Bot:
                 unrealised += total - tr["sol_in"]
         return unrealised
 
+    # ------------------------------------------------------------------ phone control
+    def positions_text(self) -> str:
+        trades = self.db.open_trades()
+        if not trades:
+            return "No open positions."
+        prices = self._marks(trades)
+        lines = []
+        for tr in trades:
+            price = prices.get(tr["mint"])
+            age = (time.time() - tr["opened_at"]) / 60
+            if price and tr["entry_price_usd"]:
+                value = tr["sol_in"] * price / tr["entry_price_usd"] * tr["token_amount"] / max(tr["token_amount_initial"], 1)
+                pnl = ((tr["sol_out"] + value) / tr["sol_in"] - 1) * 100
+                pnl_s = f"{pnl:+.1f}%"
+            else:
+                pnl_s = "?"
+            lines.append(f"• {tr['symbol']} ({tr['stage']}) {pnl_s} · {tr['sol_in']:.3f} SOL · {age:.0f}m"
+                         f"{' · TP taken' if tr['took_profit'] else ''}")
+        return "Open positions:\n" + "\n".join(lines)
+
+    def trades_text(self, n: int = 10) -> str:
+        rows = self.db.closed_trades(paper=self.ex.paper)[-n:]
+        if not rows:
+            return "No closed trades yet."
+        out = []
+        for r in rows:
+            pct = r["pnl_sol"] / r["sol_in"] * 100 if r["sol_in"] else 0
+            out.append(f"{'✅' if pct > 0 else '🔴'} {r['symbol']} {pct:+.1f}% £{(r['pnl_gbp'] or 0):+.2f} ({r['exit_reason']})")
+        return "Last trades:\n" + "\n".join(out)
+
+    def settings_text(self) -> str:
+        keys = list(SETTABLE)
+        return (f"Mode: {'PAPER' if self.ex.paper else 'LIVE'}{' · PAUSED' if self.paused else ''}\n"
+                + "\n".join(f"{k} = {getattr(self.cfg, k)}" for k in keys))
+
+    def handle_command(self, cmd: str, args: list[str]) -> str:
+        if cmd in ("start", "help"):
+            return "Commands:\n" + "\n".join(f"/{c} - {d}" for c, d in COMMANDS)
+        if cmd == "status":
+            return f"{self.report()}{' · PAUSED' if self.paused else ''}" + (f"\nStopped for today: {self.halted_reason}" if self.halted_reason else "")
+        if cmd == "positions":
+            return self.positions_text()
+        if cmd == "trades":
+            return self.trades_text()
+        if cmd == "pause":
+            self.db.put("paused", True)
+            return "⏸ Paused: no new trades. Open positions are still managed. /resume to continue."
+        if cmd == "resume":
+            self.db.put("paused", False)
+            return "▶️ Resumed."
+        if cmd == "sellall":
+            if args[:1] != ["confirm"]:
+                return f"This sells all {len(self.db.open_trades())} open positions now. Send: /sellall confirm"
+            self.db.put("paused", True)
+            self.manage_positions(force_reason="phone_sell_all")
+            return f"🧯 Sold everything and paused (send /resume to trade again).\n{self.report()}"
+        if cmd == "settings":
+            return self.settings_text()
+        if cmd == "set":
+            if len(args) != 2 or args[0] not in SETTABLE:
+                return "Usage: /set <name> <value>\nChangeable: " + ", ".join(SETTABLE)
+            name, raw = args
+            try:
+                value = SETTABLE[name](raw)
+            except ValueError:
+                return f"'{raw}' isn't a valid number."
+            old = getattr(self.cfg, name)
+            setattr(self.cfg, name, value)
+            try:
+                self.cfg.validate()
+            except ValueError as e:
+                setattr(self.cfg, name, old)
+                return f"Rejected: {e}"
+            overrides = self.db.get("overrides") or {}
+            overrides[name] = value
+            self.db.put("overrides", overrides)
+            return f"✔️ {name}: {old} → {value} (saved)"
+        if cmd == "learner":
+            sm = self.learner.summary()
+            w = "\n".join(f"  {k}: {v:+.2f}" for k, v in sm["strongest_weights"].items())
+            return (f"Trades learned: {sm['trades_learned']} (pre-trained on {sm['pretrained_on_samples']})\n"
+                    f"Base expectation: {sm['base_expectation_pct']:+.2f}%/trade\nStrongest factors:\n{w}")
+        return f"Unknown command /{cmd}. Send /help"
+
+    def process_commands(self) -> None:
+        if not self.control:
+            return
+        for cmd, args in self.control.pending():
+            try:
+                reply = self.handle_command(cmd, args)
+            except Exception as e:   # never let a phone command crash the trading loop
+                log.exception("command /%s failed", cmd)
+                reply = f"Command failed: {e}"
+            self.notify.send(reply)
+
     # ------------------------------------------------------------------ loop
     def report(self) -> str:
         today = self.db.closed_trades(since=day_start_ts(), paper=self.ex.paper)
@@ -279,6 +394,7 @@ class Bot:
             now = time.time()
             do_scan = now - last_scan >= self.cfg.scan_interval_seconds
             try:
+                self.process_commands()
                 self.tick(do_scan)
                 errors_in_a_row = 0
             except JupiterError as e:

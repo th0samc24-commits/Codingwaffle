@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 
 import httpx
 
@@ -61,3 +62,65 @@ def find_chat_id(bot_token: str) -> list[tuple[str, str]]:
             name = chat.get("username") or chat.get("first_name") or chat.get("title") or ""
             out[str(chat["id"])] = name
     return list(out.items())
+
+
+COMMANDS = [
+    ("status", "Today's P&L, balance, open positions"),
+    ("positions", "Open positions with live P&L"),
+    ("trades", "Last 10 closed trades"),
+    ("pause", "Stop opening new trades (keeps managing open ones)"),
+    ("resume", "Start opening trades again"),
+    ("sellall", "Sell every open position now"),
+    ("settings", "Show key settings"),
+    ("set", "Change a setting, e.g. /set trade_size_sol 0.05"),
+    ("learner", "What the bot has learned"),
+    ("help", "List commands"),
+]
+
+
+class TelegramControl:
+    """Receives commands from YOUR chat only (TELEGRAM_CHAT_ID); everyone else is ignored.
+    Long-polls Telegram on a background thread; the bot executes commands on its main loop."""
+
+    def __init__(self, bot_token: str, chat_id: str):
+        self.enabled = bool(bot_token and chat_id)
+        self.chat_id = str(chat_id)
+        self._q: queue.Queue[tuple[str, list[str]]] = queue.Queue()
+        if self.enabled:
+            self._base = f"https://api.telegram.org/bot{bot_token}"
+            threading.Thread(target=self._worker, daemon=True, name="telegram-cmd").start()
+
+    def _worker(self) -> None:
+        with httpx.Client(timeout=40) as http:
+            offset = None
+            try:  # skip anything sent while the bot was offline, so an old /sellall is never replayed
+                old = http.get(f"{self._base}/getUpdates", params={"offset": -1}).json().get("result", [])
+                if old:
+                    offset = old[-1]["update_id"] + 1
+                http.post(f"{self._base}/setMyCommands",
+                          json={"commands": [{"command": c, "description": d} for c, d in COMMANDS]})
+            except (httpx.HTTPError, ValueError) as e:
+                log.warning("telegram setup failed: %s", e)
+            while True:
+                try:
+                    params = {"timeout": 30, "allowed_updates": '["message"]'}
+                    if offset is not None:
+                        params["offset"] = offset
+                    for u in http.get(f"{self._base}/getUpdates", params=params).json().get("result", []):
+                        offset = u["update_id"] + 1
+                        msg = u.get("message") or {}
+                        if str((msg.get("chat") or {}).get("id")) != self.chat_id:
+                            log.warning("ignored telegram message from unknown chat %s", (msg.get("chat") or {}).get("id"))
+                            continue
+                        parts = (msg.get("text") or "").strip().split()
+                        if parts and parts[0].startswith("/"):
+                            self._q.put((parts[0][1:].split("@")[0].lower(), parts[1:]))
+                except (httpx.HTTPError, ValueError, KeyError) as e:
+                    log.debug("telegram poll error: %s", e)
+                    time.sleep(5)
+
+    def pending(self) -> list[tuple[str, list[str]]]:
+        out = []
+        while not self._q.empty():
+            out.append(self._q.get_nowait())
+        return out

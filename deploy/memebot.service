@@ -1,0 +1,19 @@
+[Unit]
+Description=memebot - Jupiter meme coin bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+ExecStart=__DIR__/.venv/bin/python -m memebot run
+Restart=always
+RestartSec=15
+# bot keeps state in memebot.db, so restarts resume managing open positions
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
