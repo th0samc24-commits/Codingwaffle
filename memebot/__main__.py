@@ -6,6 +6,8 @@
     python -m memebot telegram-test # find your chat id / send a test alert
     python -m memebot record --hours 6   # record live market data (no trading)
     python -m memebot backtest           # test current .env settings on recorded data
+    python -m memebot tune               # search for better settings (validated on unseen data)
+    python -m memebot train              # pre-train the learner on recorded data
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ from .notify import Notifier, find_chat_id
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="memebot")
-    ap.add_argument("command", choices=["run", "scan", "report", "sell-all", "telegram-test", "record", "backtest"])
+    ap.add_argument("command", choices=["run", "scan", "report", "sell-all", "telegram-test", "record", "backtest", "train", "tune"])
     ap.add_argument("--env", default=".env")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--hours", type=float, default=2.0, help="record: how long to record")
@@ -45,9 +47,9 @@ def main(argv: list[str] | None = None) -> int:
                                requests_per_second=cfg.jupiter_requests_per_second)
         Recorder(cfg, client, args.data).run(args.hours)
         return 0
-    if args.command == "backtest":
+    if args.command in ("backtest", "train", "tune"):
         from .backtest import main as bt_main
-        return bt_main(cfg, args.data)
+        return bt_main(cfg, args.data, mode=args.command)
     client = JupiterClient(cfg.jupiter_base_url, cfg.jupiter_api_key,
                            requests_per_second=cfg.jupiter_requests_per_second)
     db = DB(cfg.db_path)
@@ -70,9 +72,9 @@ def main(argv: list[str] | None = None) -> int:
         for t in sorted(tokens, key=lambda t: -t.liquidity):
             reasons = hard_filter(t, cfg)
             score = bot.learner.score(features(t), [f"stage:{t.stage}"])
-            mark = "PASS" if not reasons and score >= cfg.entry_score_threshold else "skip"
+            mark = "PASS" if not reasons and score >= cfg.min_expected_pnl_pct else "skip"
             print(f"{mark} {t.symbol:<10} {t.stage:<6} mcap=${t.mcap:>11,.0f} liq=${t.liquidity:>9,.0f} "
-                  f"holders={t.holders:<5} organic={t.organic_score:>3.0f} score={score:.2f}  "
+                  f"holders={t.holders:<5} organic={t.organic_score:>3.0f} exp={score:+5.1f}%  "
                   f"{'; '.join(reasons[:3])}")
     elif args.command == "report":
         print(bot.report())

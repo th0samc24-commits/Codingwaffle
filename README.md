@@ -10,12 +10,39 @@ Scans Solana meme coins in the **Soon** stage (still on a launchpad bonding curv
 > * It starts in **paper mode** (`DRY_RUN=true`): real Jupiter prices, no transactions sent. Run it like this for at least a week, check `python -m memebot report`, and only go live if the numbers hold up.
 > * Use a **dedicated hot wallet** that holds only what you can afford to lose completely. Never use your main wallet's key.
 
+## What live testing showed (Dec 2026, ~2h of recorded Jupiter data, ~500 coins, ~5,500 snapshots)
+
+* **Every round trip costs about 2.3–2.5%** (pool fees of about 1% a side on pump.fun's AMM, plus Jupiter Ultra's 0.1% a side, plus price impact). A trade has to move more than that just to break even.
+* **No exit strategy made money on an average coin.** Over 144 stop/take-profit/hold combinations, every one averaged about −3% per trade, mostly fees.
+* **Chasing loses most.** Coins up more than 3% in 5 minutes, or with a burst of traders or net buyers, did worse than average in both halves of the data. The original scoring *rewarded* that, so it was buying the wrong coins.
+* Calm, liquid coins with established holder bases lost least, but they rarely move enough to beat fees.
+* "Soon" and brand-new coins are the only ones volatile enough to beat fees, but results swung from +13% to −19% between hours. There's no reliable edge there yet.
+* Scoring coins by **predicted profit** picked better than random on held-out data, in every train/test split (about +1% per trade). Scoring by **chance of winning** picked *worse* than random.
+
+What changed as a result:
+1. The learner now predicts each trade's **expected profit after fees** and only buys when that's above `MIN_EXPECTED_PNL_PCT` (default 0). In a market like the one tested it mostly **sits out**, which is the cheapest thing it can do.
+2. Anti-chase filters: `MAX_PRICE_CHANGE_5M_PCT=5` and `MAX_ABS_PRICE_CHANGE_1H_PCT=40`.
+3. The prior weights were re-fitted to the measured directions (penalise activity bursts and 5m pumps, reward holder base and liquidity).
+4. All open positions are priced with **one batched request** (it was one quote each), checked every 4s, and re-checked *during* slow scans. Before, a scan could leave positions unwatched for ~2 minutes.
+5. Expensive honeypot checks run only on the best 5 candidates per scan. `MAX_TRADES_PER_DAY` is down from 150 to 60, because every trade pays ~2.5%.
+
+**Do your own research loop.** Markets change, so re-run this regularly:
+
+```bash
+python -m memebot record --hours 24     # record live data (no trading, no wallet needed)
+python -m memebot tune                  # search settings on the first 60%, check on the unseen last 40%
+python -m memebot train                 # fit the bot's model to the recording before running it
+python -m memebot backtest              # replay your current .env settings
+```
+
+Only trust a setting if it's positive on the **test** (unseen) part. A setting that only looks good on the data it was tuned on is noise.
+
 ## How it works
 
 ```
-every 20s   scan  ─▶ hard filters ─▶ Jupiter Shield ─▶ score (learned) ─▶ liquidity / honeypot test ─▶ BUY
-every 10s   for each open position: real sell quote ─▶ stop loss / take profit / trailing stop / time stop
-on close    learner updates weights, bucket stats, blacklists rug devs
+every 20s   scan ─▶ hard filters ─▶ Jupiter Shield ─▶ expected profit (learned) ≥ gate ─▶ top 5 ─▶ liquidity / honeypot test ─▶ BUY
+every 4s    one batched price call for all positions ─▶ stop loss / take profit / trailing stop / time stop ─▶ sell at real quote
+on close    learner updates its profit model and bucket stats, blacklists rug devs
 ```
 
 **Scanning (`scanner.py`).** Jupiter's website tabs aren't a public API, so the bot rebuilds them from the documented Tokens v2 API: `/recent`, `toptrending/5m`, `toporganicscore/5m` and `toptraded/1h`, plus a **watchlist** that keeps re-checking new launches for `WATCH_HOURS`.
@@ -30,8 +57,8 @@ on close    learner updates weights, bucket stats, blacklists rug devs
 **Exits.** Stop loss, then take-profit on part of the position, then a trailing stop on the rest, plus a max hold time. Position value always comes from a real Jupiter sell quote, so a liquidity pull shows up straight away. If no sell route exists for 3 checks in a row, the trade is recorded as a rug.
 
 **Learning (`learner.py`).**
-1. An online logistic-regression model predicts P(profitable) from 14 entry features. Big losses carry more weight than small ones, so it learns most from its worst mistakes. For the first ~40 trades it's blended with a hand-tuned heuristic.
-2. Per-stage and per-launchpad win rates scale scores down for categories that keep losing.
+1. An online linear model predicts each trade's **net profit %** from 14 entry features, and is updated after every closed trade. Because the error is squared, big losses teach it the most. It starts from a data-derived prior, or from `memebot train` on your own recordings.
+2. Per-stage and per-launchpad average results adjust the prediction for categories that keep losing.
 3. Any token that loses ≥50% or can't be sold is blacklisted, and so is its **dev wallet**, for good.
 
 **Risk (`risk.py`).** Fixed size per trade, capped at a % of balance, with a SOL reserve kept back for fees. Also enforces max open positions, max trades per day, a cool-off after a losing streak, and the daily target and loss limit (open losses count towards the limit). When the day is stopped it closes all positions and resumes at 00:00 UTC.

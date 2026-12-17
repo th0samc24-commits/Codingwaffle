@@ -42,7 +42,7 @@ class Config:
     max_trade_pct_of_balance: float = 10.0
     min_sol_reserve: float = 0.05
     max_open_positions: int = 4
-    max_trades_per_day: int = 150
+    max_trades_per_day: int = 60
     pause_after_consecutive_losses: int = 4
     pause_minutes: float = 20.0
 
@@ -73,8 +73,11 @@ class Config:
     min_traders_5m: int = 25
     max_price_impact_pct: float = 3.0
     max_roundtrip_loss_pct: float = 6.0
-    entry_score_threshold: float = 0.55
+    max_price_change_5m_pct: float = 5.0
+    max_abs_price_change_1h_pct: float = 40.0
+    min_expected_pnl_pct: float = 0.0
 
+    max_candidates_per_scan: int = 5
     scan_interval_seconds: float = 20.0
     position_check_seconds: float = 4.0
     db_path: str = "memebot.db"

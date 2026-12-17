@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import random
 import sqlite3
 import statistics
@@ -116,8 +117,8 @@ def simulate_exit(cfg: Config, times: list, prices: list, start_at: float) -> tu
     return None  # ran out of recorded data before the position would close
 
 
-def run(cfg: Config, snaps: list[Snap], last_at: float, learn: bool = True) -> Result:
-    learner = Learner(_MemDB())
+def run(cfg: Config, snaps: list[Snap], last_at: float, learn: bool = True, state: dict | None = None) -> Result:
+    learner = learner_from_state(state)
     open_until: list[float] = []
     last_entry: dict[str, float] = {}
     pending: list[tuple[float, dict, float, str, str]] = []   # (exit_at, features, pnl, stage, lp) for learning
@@ -140,7 +141,7 @@ def run(cfg: Config, snaps: list[Snap], last_at: float, learn: bool = True) -> R
         if hard_filter(t, cfg):
             continue
         f = features(t)
-        if learner.score(f, bucket_keys(t.stage, t.launchpad)) < cfg.entry_score_threshold:
+        if learner.score(f, bucket_keys(t.stage, t.launchpad)) < cfg.min_expected_pnl_pct:
             continue
         cost = s.roundtrip if s.roundtrip is not None else DEFAULT_ROUNDTRIP_PCT
         if cost > cfg.max_roundtrip_loss_pct:
@@ -169,7 +170,7 @@ SEARCH_SPACE = {
     "take_profit_sell_fraction": [0.3, 0.5, 0.75, 1.0],
     "trailing_stop_pct": [8, 12, 15, 20, 30],
     "max_hold_minutes": [5, 10, 15, 25, 45, 60],
-    "entry_score_threshold": [0.4, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75],
+    "min_expected_pnl_pct": [-3, -2, -1, 0, 1],
     "min_buy_sell_ratio_5m": [0.8, 1.0, 1.05, 1.2, 1.5],
     "min_traders_5m": [5, 10, 25, 50, 100],
     "min_liquidity_usd": [5_000, 10_000, 15_000, 30_000, 60_000],
@@ -177,6 +178,8 @@ SEARCH_SPACE = {
     "min_organic_score": [0, 20, 40, 60],
     "max_top10_holder_pct": [25, 35, 50],
     "max_age_hours": [2, 6, 24, 48, 24 * 30],
+    "max_price_change_5m_pct": [1, 3, 5, 20, 150],
+    "max_open_positions": [4, 8],
     "max_mcap_usd": [500_000, 2_000_000, 5_000_000, 50_000_000],
     "scan_stages": [("soon", "bonded"), ("bonded",), ("soon",)],
 }
@@ -199,12 +202,107 @@ def search(cfg: Config, snaps: list[Snap], last_at: float, n: int = 1500, seed: 
     return scored, train, test, split_at
 
 
-def main(cfg: Config, path: str) -> int:
+def main(cfg: Config, path: str, mode: str = "backtest", db_path: str | None = None) -> int:
     snaps, last_at = load(path, cfg)
     if not snaps:
         print("no data - run `python -m memebot record` first")
         return 1
     hours = (last_at - snaps[0].at) / 3600
     print(f"{len(snaps)} snapshots of {len({s.token.mint for s in snaps})} tokens over {hours:.1f}h")
-    print("current settings:", run(cfg, snaps, last_at).line())
+    if mode == "backtest":
+        print("current settings:", run(cfg, snaps, last_at).line())
+        st = pretrain_state(cfg, snaps, last_at)
+        if st:
+            cut = snaps[int(len(snaps) * 0.6)].at
+            tr_state = pretrain_state(cfg, [s for s in snaps if s.at < cut], cut)
+            test = [s for s in snaps if s.at >= cut]
+            print("last 40%, heuristic start:  ", run(cfg, test, last_at).line())
+            print("last 40%, pretrained start: ", run(cfg, test, last_at, state=tr_state).line())
+    elif mode == "train":
+        from .db import DB
+        st = pretrain_state(cfg, snaps, last_at)
+        if not st:
+            print("not enough data to train (need more recorded hours)")
+            return 1
+        from .learner import STATE_KEY
+        DB(db_path or cfg.db_path).put(STATE_KEY, st)
+        print(f"learner pre-trained on {st['pretrained_on']} simulated trades and saved to {db_path or cfg.db_path}")
+        print(f"baseline expectation {st['b']:+.2f}% per trade before features")
+        print("weights:", {k: round(v, 2) for k, v in sorted(st["w"].items(), key=lambda kv: -abs(kv[1]))})
+    elif mode == "tune":
+        scored, train, test, split_at = search(cfg, snaps, last_at)
+        if not scored:
+            print("no setting produced enough trades - record more data")
+            return 1
+        print("baseline on test:", run(cfg, test, last_at).line())
+        print("\ntop settings (chosen on first 60%, checked on last 40% they never saw):")
+        for sc, c, r in scored[:5]:
+            print(f"\n train: {r.line()}\n test:  {run(c, test, last_at).line()}")
+            print("  " + " ".join(f"{k.upper()}={','.join(getattr(c, k)) if isinstance(getattr(c, k), tuple) else getattr(c, k)}"
+                                  for k in SEARCH_SPACE))
     return 0
+
+
+# ---------------------------------------------------------------- pre-training the learner
+def labelled_samples(cfg: Config, snaps: list[Snap], last_at: float) -> list[tuple[Snap, dict, float]]:
+    """Every safe snapshot -> (features, net P&L % if the bot had bought it with cfg's exit rules)."""
+    out = []
+    for s in snaps:
+        t = s.token
+        if s.at + cfg.max_hold_minutes * 60 + 120 > last_at or t.stage not in cfg.scan_stages:
+            continue
+        if t.mint_authority_disabled is False or t.freeze_authority_disabled is False or t.is_sus:
+            continue
+        sim = simulate_exit(cfg, s.times, s.prices, s.at)
+        if sim is None:
+            continue
+        cost = s.roundtrip if s.roundtrip is not None else DEFAULT_ROUNDTRIP_PCT
+        out.append((s, features(t), (sim[0] * (1 - (cost + NETWORK_FEE_PCT) / 100) - 1) * 100))
+    return out
+
+
+def fit_linear(samples: list[tuple[dict, float]], prior_w: dict, prior_b: float,
+               epochs: int = 400, lr: float = 0.05, ridge: float = 5.0, clip: float = 30.0):
+    """Ridge regression of net P&L % on features (gradient descent, shrunk towards zero)."""
+    keys = list(samples[0][0])
+    w = {k: 0.0 for k in keys}
+    b = statistics.mean(max(-clip, min(clip, p)) for _, p in samples)
+    n = len(samples)
+    for _ in range(epochs):
+        gw = {k: 0.0 for k in keys}
+        gb = 0.0
+        for f, p in samples:
+            e = b + sum(w[k] * f[k] for k in keys) - max(-clip, min(clip, p))
+            for k in keys:
+                gw[k] += e * f[k]
+            gb += e
+        for k in keys:
+            w[k] -= lr * (gw[k] / n + ridge * w[k] / n)
+        b -= lr * gb / n
+    return w, b
+
+
+def pretrain_state(cfg: Config, snaps: list[Snap], last_at: float, trust: int = 150) -> dict | None:
+    samples = labelled_samples(cfg, snaps, last_at)
+    if len(samples) < 50:
+        return None
+    from .filters import HEURISTIC_BIAS, HEURISTIC_WEIGHTS
+    w, b = fit_linear([(f, p) for _, f, p in samples], HEURISTIC_WEIGHTS, HEURISTIC_BIAS)
+    buckets: dict[str, list[float]] = {}
+    for s, _, p in samples:
+        for k in bucket_keys(s.token.stage, s.token.launchpad):
+            c = buckets.setdefault(k, [0.0, 0.0])
+            c[0] += 1
+            c[1] += max(-30.0, min(30.0, p))
+    # cap bucket weight so the bot's own live trades can still move them
+    buckets = {k: [min(c, 30.0), sm / c * min(c, 30.0)] for k, (c, sm) in buckets.items()}
+    return {"w": w, "b": b, "n": trust, "buckets": buckets, "pretrained_on": len(samples)}
+
+
+def learner_from_state(state: dict | None) -> Learner:
+    lr = Learner(_MemDB())
+    if state:
+        lr.w, lr.b, lr.n = dict(state["w"]), state["b"], state["n"]
+        lr.buckets = {k: list(v) for k, v in state["buckets"].items()}
+        lr.pretrained_on = state.get("pretrained_on", 0)
+    return lr

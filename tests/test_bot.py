@@ -23,8 +23,8 @@ def raw_token(mint, **over):
         "audit": {"mintAuthorityDisabled": True, "freezeAuthorityDisabled": True,
                   "topHoldersPercentage": 18, "devBalancePercentage": 1},
         "stats5m": {"buyVolume": 30_000, "sellVolume": 18_000, "numTraders": 140, "numNetBuyers": 25,
-                    "priceChange": 12},
-        "stats1h": {"priceChange": 60},
+                    "priceChange": 2},
+        "stats1h": {"priceChange": 15},
     }
     d.update(over)
     return d
@@ -56,6 +56,7 @@ class FakeJupiter:
 
 
 def make(tmp_path, tokens, **cfg_over):
+    cfg_over.setdefault("min_expected_pnl_pct", -100)   # these tests exercise mechanics, not the entry model
     cfg = Config(db_path=str(tmp_path / "t.db"), min_age_minutes=0, **cfg_over)
     client = FakeJupiter(tokens)
     db = DB(cfg.db_path)
@@ -160,7 +161,7 @@ def test_learner_lowers_score_for_losing_pattern(tmp_path):
     before = lr.score(f, ["stage:bonded"])
     for _ in range(30):
         lr.learn(f, -20.0, ["stage:bonded"])
-    assert lr.score(f, ["stage:bonded"]) < before - 0.15
+    assert lr.score(f, ["stage:bonded"]) < before - 3
 
 
 def test_wallet_signing_roundtrip():
@@ -225,3 +226,13 @@ def test_backtest_exit_simulation():
     gross, why, _ = simulate_exit(cfg, t, [1, 1, 0, 0, 0, 0], 0)
     assert why == "rug" and gross == 0
     assert simulate_exit(cfg, [1, 30], [1, 1.1], 0) is None          # not enough data yet
+
+
+def test_chase_filter_and_ev_gate(tmp_path):
+    cfg = Config(min_age_minutes=0)
+    pumped = Token.from_api(raw_token("p", stats5m={"buyVolume": 3e4, "sellVolume": 1e4, "numTraders": 200,
+                                                     "numNetBuyers": 40, "priceChange": 25}), cfg)
+    assert any("chasing" in r for r in hard_filter(pumped, cfg))
+    bot, fake, db = make(tmp_path, [raw_token("q")], min_expected_pnl_pct=50)   # nothing expected to make 50%
+    bot.tick(do_scan=True)
+    assert not db.open_trades()

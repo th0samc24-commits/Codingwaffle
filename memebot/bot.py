@@ -31,6 +31,7 @@ class Bot:
         self.quote_failures: dict[int, int] = {}
         self.halted_reason: str | None = None
         self.halted_day: float = 0.0
+        self._last_manage = 0.0
 
     # ------------------------------------------------------------------ entries
     def find_entries(self) -> list[tuple[float, Token, dict]]:
@@ -56,8 +57,8 @@ class Bot:
                 continue
             f = features(t)
             score = self.learner.score(f, bucket_keys(t.stage, t.launchpad))
-            if score < self.cfg.entry_score_threshold:
-                self.db.log_rejection(t.mint, t.symbol, t.stage, [f"score {score:.2f} below threshold"])
+            if score < self.cfg.min_expected_pnl_pct:
+                self.db.log_rejection(t.mint, t.symbol, t.stage, [f"expected {score:+.1f}% below {self.cfg.min_expected_pnl_pct:+.1f}%"])
                 continue
             picks.append((score, t, f))
         picks.sort(key=lambda x: -x[0])
@@ -89,7 +90,8 @@ class Bot:
         if not ok:
             log.debug("not opening: %s", why)
             return
-        for score, t, f in self.find_entries():
+        for score, t, f in self.find_entries()[: self.cfg.max_candidates_per_scan]:
+            self._keep_positions_fresh()
             ok, why = self.risk.can_open(len(self.db.open_trades()), self.ex.sol_balance())
             if not ok:
                 break
@@ -114,13 +116,18 @@ class Bot:
                 token_amount_initial=fill.out_amount, peak_value_sol=sol_in, score=score,
                 features=f, buy_sig=fill.signature, sell_sigs="[]", entry_price_usd=entry_price,
             )
-            log.info("BUY  %-10s %-6s score=%.2f size=%.3f SOL mcap=$%s liq=$%s %s",
+            log.info("BUY  %-10s %-6s exp=%+.1f%% size=%.3f SOL mcap=$%s liq=$%s %s",
                      t.symbol, t.stage, score, sol_in, f"{t.mcap:,.0f}", f"{t.liquidity:,.0f}", detail)
-            self.notify.send(f"🟢 BUY {t.symbol} ({t.stage})\n{sol_in:.3f} SOL · score {score:.2f}\n"
+            self.notify.send(f"🟢 BUY {t.symbol} ({t.stage})\n{sol_in:.3f} SOL · expected {score:+.1f}%\n"
                              f"mcap ${t.mcap:,.0f} · liq ${t.liquidity:,.0f}\n"
                              f"https://jup.ag/tokens/{t.mint}")
 
     # ------------------------------------------------------------------ exits
+    def _keep_positions_fresh(self) -> None:
+        """Scans can take a while on a rate-limited API; never let open positions go unwatched."""
+        if self.db.open_trades() and time.time() - self._last_manage >= self.cfg.position_check_seconds:
+            self.manage_positions()
+
     def _sell(self, trade, amount: int, reason: str, final: bool) -> bool:
         if not self.ex.paper:
             actual = self.ex.token_balance(trade["mint"])
@@ -197,6 +204,7 @@ class Bot:
         """Check every open position against the exit rules. Returns total unrealised P&L in SOL.
         Triggers use the mid price relative to entry (same as the backtester); the actual sell
         is always executed at a real Jupiter quote."""
+        self._last_manage = time.time()
         unrealised = 0.0
         trades = self.db.open_trades()
         prices = self._marks(trades) if not force_reason else {}

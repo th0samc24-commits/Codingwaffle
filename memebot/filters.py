@@ -54,8 +54,10 @@ def hard_filter(t: Token, cfg: Config, shield_warnings: list[dict] | None = None
         r.append(f"5m buy/sell {t.buy_sell_ratio_5m:.2f} < {cfg.min_buy_sell_ratio_5m}")
     if t.num_traders_5m < cfg.min_traders_5m:
         r.append(f"only {t.num_traders_5m} traders in 5m")
-    if t.price_change_5m > 150:
-        r.append(f"already pumped {t.price_change_5m:.0f}% in 5m (chasing)")
+    if t.price_change_5m > cfg.max_price_change_5m_pct:
+        r.append(f"already up {t.price_change_5m:.0f}% in 5m (chasing)")
+    if abs(t.price_change_1h) > cfg.max_abs_price_change_1h_pct:
+        r.append(f"{t.price_change_1h:+.0f}% in 1h (too wild)")
     return r
 
 
@@ -82,15 +84,18 @@ def features(t: Token) -> dict[str, float]:
     }
 
 
-# Prior beliefs used until the learner has enough trades of its own.
+# Prior: expected net P&L % (after ~2.5% round-trip costs) from entry features.
+# Directions come from ~2h of recorded live Jupiter data (see `python -m memebot tune/train`):
+# chasing activity/5m pumps lost the most; established holder bases and liquidity lost least.
+# Replace with data-fitted weights via `python -m memebot train`.
 HEURISTIC_WEIGHTS = {
-    "liquidity": 0.5, "mcap": -0.2, "holders": 0.4, "organic": 0.7, "top_holders": 0.5,
-    "dev_balance": 0.3, "buy_pressure": 0.8, "net_buyers": 0.5, "traders": 0.3,
-    "momentum_5m": 0.4, "momentum_1h": 0.1, "age": 0.0, "stage_soon": 0.0, "stage_bonded": 0.1,
+    "liquidity": 0.4, "mcap": 0.3, "holders": 0.8, "organic": 0.0, "top_holders": 0.5,
+    "dev_balance": 0.1, "buy_pressure": -0.1, "net_buyers": -0.5, "traders": -1.0,
+    "momentum_5m": -0.9, "momentum_1h": 0.5, "age": 0.0, "stage_soon": 0.0, "stage_bonded": 0.0,
 }
-HEURISTIC_BIAS = -0.4
+HEURISTIC_BIAS = -2.5
 
 
 def heuristic_score(f: dict[str, float]) -> float:
-    z = HEURISTIC_BIAS + sum(HEURISTIC_WEIGHTS.get(k, 0.0) * v for k, v in f.items())
-    return 1 / (1 + math.exp(-z))
+    """Expected net P&L % under the prior."""
+    return HEURISTIC_BIAS + sum(HEURISTIC_WEIGHTS.get(k, 0.0) * v for k, v in f.items())
