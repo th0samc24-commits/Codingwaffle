@@ -43,10 +43,12 @@ def basic_safe(t) -> bool:
 
 
 class Recorder:
-    def __init__(self, cfg: Config, client: JupiterClient, path: str):
+    def __init__(self, cfg: Config, client: JupiterClient, path: str, probes_per_cycle: int = RANDOM_COST_PROBES_PER_CYCLE):
         self.cfg, self.client = cfg, client
         self.scanner = Scanner(client, cfg)
+        self.probes_per_cycle = probes_per_cycle
         self.conn = sqlite3.connect(path)
+        self.conn.execute("PRAGMA journal_mode=WAL")   # lets research read while recording
         self.conn.executescript(SCHEMA)
         self.last_snap: dict[str, float] = {}
         self.track: dict[str, float] = {}  # mint -> track until
@@ -64,16 +66,17 @@ class Recorder:
         except (JupiterError, KeyError, ValueError):
             return None
 
-    def snapshot(self) -> int:
+    def snapshot(self, tokens=None) -> int:
+        """Store snapshots. `tokens`: results of a scan already done (the trading bot passes its own)."""
+        import random
         now = time.time()
         n = 0
         probes = 0
-        import random
-        for t in self.scanner.scan():
+        for t in (tokens if tokens is not None else self.scanner.scan()):
             if not basic_safe(t) or now - self.last_snap.get(t.mint, 0) < SNAPSHOT_EVERY_S:
                 continue
             chance = 0.5 if t.liquidity > 100_000 else 0.15      # liquid coins were under-sampled
-            probe = not hard_filter(t, self.cfg) or (probes < RANDOM_COST_PROBES_PER_CYCLE and random.random() < chance)
+            probe = probes < self.probes_per_cycle and (not hard_filter(t, self.cfg) or random.random() < chance)
             rt = self.roundtrip_pct(t.mint) if probe else None
             probes += probe
             tok = {k: v for k, v in asdict(t).items() if k != "raw"}
@@ -105,6 +108,12 @@ class Recorder:
         self.conn.executemany("INSERT INTO prices VALUES(?,?,?)", [(m, now, 0.0) for m in mints if m not in prices])
         self.conn.commit()
         return len(prices)
+
+    def prune(self, keep_hours: float) -> None:
+        cutoff = time.time() - keep_hours * 3600
+        self.conn.execute("DELETE FROM snapshots WHERE at < ?", (cutoff,))
+        self.conn.execute("DELETE FROM prices WHERE at < ?", (cutoff - TRACK_MINUTES * 60,))
+        self.conn.commit()
 
     def run(self, hours: float) -> None:
         end = time.time() + hours * 3600

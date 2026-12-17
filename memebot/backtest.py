@@ -65,16 +65,16 @@ class Result:
                 f"median {med:+6.2f}%  total {self.total:+8.1f}%  exits {self.exits}")
 
 
-def load(path: str, cfg: Config) -> tuple[list[Snap], float]:
+def load(path: str, cfg: Config, since: float = 0.0) -> tuple[list[Snap], float]:
     conn = sqlite3.connect(path)
     series: dict[str, tuple[list, list]] = {}
-    for mint, at, p in conn.execute("SELECT mint, at, usd_price FROM prices ORDER BY mint, at"):
+    for mint, at, p in conn.execute("SELECT mint, at, usd_price FROM prices WHERE at >= ? ORDER BY mint, at", (since,)):
         ts, ps = series.setdefault(mint, ([], []))
         ts.append(at)
         ps.append(p)
     last_at = conn.execute("SELECT MAX(at) FROM prices").fetchone()[0] or 0
     snaps = []
-    for at, tok, rt in conn.execute("SELECT at, token, roundtrip_pct FROM snapshots ORDER BY at"):
+    for at, tok, rt in conn.execute("SELECT at, token, roundtrip_pct FROM snapshots WHERE at >= ? ORDER BY at", (since,)):
         d = json.loads(tok)
         t = Token(**d, raw={})
         ts, ps = series.get(t.mint, ([], []))

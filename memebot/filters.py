@@ -104,9 +104,9 @@ COST_MODEL: dict = {"a": 2.3, "b": -1.2, "lp": {"met-dbc": 0.9}}
 
 
 def set_cost_model(model: dict | None) -> None:
+    global COST_MODEL
     if model:
-        COST_MODEL.clear()
-        COST_MODEL.update(model)
+        COST_MODEL = {"a": model["a"], "b": model["b"], "lp": dict(model.get("lp", {}))}   # atomic swap
 
 
 def estimated_roundtrip_pct(t: Token) -> float:

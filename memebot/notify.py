@@ -74,6 +74,7 @@ COMMANDS = [
     ("settings", "Show key settings"),
     ("set", "Change a setting, e.g. /set trade_size_sol 0.05"),
     ("learner", "What the bot has learned"),
+    ("research", "Retrain on recorded data now and report"),
     ("help", "List commands"),
 ]
 

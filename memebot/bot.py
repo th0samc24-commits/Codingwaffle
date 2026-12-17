@@ -11,6 +11,7 @@ from .filters import NETWORK_FEE_PCT, estimated_roundtrip_pct, features, hard_fi
 from .jupiter import JupiterClient, JupiterError
 from .learner import Learner, bucket_keys
 from .notify import COMMANDS, Notifier, TelegramControl
+from .research import ResearchRunner, summary_text
 from .risk import Risk
 from .scanner import Scanner, Token
 
@@ -34,6 +35,12 @@ class Bot:
         self.notify = notifier or Notifier()
         self.control: TelegramControl | None = None
         set_cost_model(db.get("cost_model"))   # fitted by `memebot train`, else built-in defaults
+        self.recorder = None
+        self.researcher: ResearchRunner | None = None
+        if cfg.auto_research:
+            from .recorder import Recorder
+            self.recorder = Recorder(cfg, client, cfg.market_db_path, probes_per_cycle=1)
+            self.researcher = ResearchRunner(cfg, cfg.market_db_path)
         for k, v in (db.get("overrides") or {}).items():   # settings changed from the phone survive restarts
             if k in SETTABLE:
                 setattr(cfg, k, SETTABLE[k](v))
@@ -49,7 +56,13 @@ class Bot:
     def find_entries(self) -> list[tuple[float, Token, dict]]:
         held = {r["mint"] for r in self.db.open_trades()}
         prelim: list[Token] = []
-        for t in self.scanner.scan():
+        scanned = self.scanner.scan()
+        if self.recorder:
+            try:
+                self.recorder.snapshot(scanned)
+            except Exception as e:
+                log.warning("recording failed: %s", e)
+        for t in scanned:
             if t.mint in held or self.db.recently_traded(t.mint, REENTRY_COOLDOWN_S):
                 continue
             bl = self.db.is_blacklisted(t.mint, t.dev)
@@ -101,8 +114,14 @@ class Bot:
     def paused(self) -> bool:
         return bool(self.db.get("paused", False))
 
+    @property
+    def edge_blocked(self) -> bool:
+        """Live mode waits for research to show a positive edge on unseen data."""
+        return (not self.ex.paper and self.cfg.require_proven_edge and self.cfg.auto_research
+                and not (self.db.get("last_research") or {}).get("edge"))
+
     def try_enter(self) -> None:
-        if self.paused:
+        if self.paused or self.edge_blocked:
             return
         open_count = len(self.db.open_trades())
         balance = self.ex.sol_balance()
@@ -306,7 +325,12 @@ class Bot:
         if cmd in ("start", "help"):
             return "Commands:\n" + "\n".join(f"/{c} - {d}" for c, d in COMMANDS)
         if cmd == "status":
-            return f"{self.report()}{' · PAUSED' if self.paused else ''}" + (f"\nStopped for today: {self.halted_reason}" if self.halted_reason else "")
+            extra = ""
+            if self.halted_reason:
+                extra += f"\nStopped for today: {self.halted_reason}"
+            if self.edge_blocked:
+                extra += "\n⛔ Live entries waiting for research to find a proven edge (/research)."
+            return f"{self.report()}{' · PAUSED' if self.paused else ''}{extra}"
         if cmd == "positions":
             return self.positions_text()
         if cmd == "trades":
@@ -344,12 +368,45 @@ class Bot:
             overrides[name] = value
             self.db.put("overrides", overrides)
             return f"✔️ {name}: {old} → {value} (saved)"
+        if cmd == "research":
+            if not self.researcher:
+                return "Research is off (AUTO_RESEARCH=false)."
+            if self.researcher.running:
+                return "Research is already running; results will arrive here."
+            self.research_step(force=True)
+            last = self.db.get("last_research")
+            prev = (f"\nLast result: edge {'YES' if last.get('edge') else 'NO'}, "
+                    f"test avg {last.get('test_avg', 0):+.2f}% on {last.get('test_trades', 0)} trades") if last and last.get("ok") else ""
+            return "🔬 Research started; results arrive here in a minute or two." + prev
         if cmd == "learner":
             sm = self.learner.summary()
             w = "\n".join(f"  {k}: {v:+.2f}" for k, v in sm["strongest_weights"].items())
             return (f"Trades learned: {sm['trades_learned']} (pre-trained on {sm['pretrained_on_samples']})\n"
                     f"Base expectation: {sm['base_expectation_pct']:+.2f}%/trade\nStrongest factors:\n{w}")
         return f"Unknown command /{cmd}. Send /help"
+
+    def research_step(self, force: bool = False) -> None:
+        if not self.researcher:
+            return
+        r = self.researcher.take_result()
+        if r is not None:
+            if r.get("ok"):
+                from .learner import STATE_KEY, Learner
+                if r.get("state"):
+                    self.db.put(STATE_KEY, r["state"])
+                    self.learner = Learner(self.db)
+                if r.get("cost_model"):
+                    self.db.put("cost_model", r["cost_model"])
+                    set_cost_model(r["cost_model"])
+                self.db.put("last_research", {k: v for k, v in r.items() if k not in ("state",)})
+            log.info(summary_text(r, not self.ex.paper, self.cfg.require_proven_edge))
+            self.notify.send(summary_text(r, not self.ex.paper, self.cfg.require_proven_edge))
+        last = self.db.get("last_research_started", 0.0)
+        if force or time.time() - last >= self.cfg.research_every_hours * 3600:
+            if self.researcher.start():
+                self.db.put("last_research_started", time.time())
+                if self.recorder:
+                    self.recorder.prune(self.cfg.research_window_hours * 2)
 
     def process_commands(self) -> None:
         if not self.control:
@@ -394,7 +451,7 @@ class Bot:
     def run(self) -> None:
         log.info("starting in %s mode", "PAPER" if self.ex.paper else "LIVE")
         self.notify.send(f"🤖 Bot started ({'PAPER' if self.ex.paper else 'LIVE - real money'})\n{self.report()}")
-        last_scan = last_report = 0.0
+        last_scan = last_report = last_poll = 0.0
         last_tg_report = time.time()
         errors_in_a_row = 0
         while True:
@@ -403,6 +460,10 @@ class Bot:
             try:
                 self.process_commands()
                 self.tick(do_scan)
+                if self.recorder and now - last_poll >= self.cfg.research_price_seconds:
+                    self.recorder.poll_prices()
+                    last_poll = now
+                self.research_step()
                 errors_in_a_row = 0
             except JupiterError as e:
                 log.warning("tick error: %s", e)

@@ -57,6 +57,7 @@ class FakeJupiter:
 
 def make(tmp_path, tokens, **cfg_over):
     cfg_over.setdefault("min_expected_pnl_pct", -100)   # these tests exercise mechanics, not the entry model
+    cfg_over.setdefault("auto_research", False)
     cfg = Config(db_path=str(tmp_path / "t.db"), min_age_minutes=0, **cfg_over)
     client = FakeJupiter(tokens)
     db = DB(cfg.db_path)
@@ -296,3 +297,19 @@ def test_cost_model_fit_and_estimate():
     dear = Token.from_api(raw_token("e", liquidity=5e3), cfg)
     assert estimated_roundtrip_pct(cheap) < 1.5 < estimated_roundtrip_pct(dear)
     set_cost_model(saved)
+
+
+def test_auto_research_records_and_gates_live(tmp_path):
+    bot, fake, db = make(tmp_path, [raw_token("r")], auto_research=True,
+                         market_db_path=str(tmp_path / "m.db"))
+    bot.tick(do_scan=True)
+    import sqlite3
+    assert sqlite3.connect(str(tmp_path / "m.db")).execute("select count(*) from snapshots").fetchone()[0] == 1
+    bot.research_step(force=True)
+    bot.researcher._thread.join(10)
+    bot.research_step()
+    assert "not enough data" in db.get("last_research", {}).get("reason", "") or db.get("last_research") is None
+    bot.ex.paper = False                       # pretend live: no proven edge -> no entries
+    assert bot.edge_blocked
+    db.put("last_research", {"ok": True, "edge": True})
+    assert not bot.edge_blocked

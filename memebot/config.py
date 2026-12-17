@@ -69,8 +69,8 @@ class Config:
     max_dev_balance_pct: float = 8.0
     min_age_minutes: float = 3.0
     max_age_hours: float = 8760.0
-    min_buy_sell_ratio_5m: float = 1.05
-    min_traders_5m: int = 25
+    min_buy_sell_ratio_5m: float = 0.8
+    min_traders_5m: int = 5
     max_price_impact_pct: float = 3.0
     max_roundtrip_loss_pct: float = 6.0
     max_price_change_5m_pct: float = 5.0
@@ -78,6 +78,12 @@ class Config:
     min_expected_pnl_pct: float = 0.0
 
     max_candidates_per_scan: int = 5
+    auto_research: bool = True
+    market_db_path: str = "market.db"
+    research_every_hours: float = 6.0
+    research_window_hours: float = 24.0
+    research_price_seconds: float = 30.0
+    require_proven_edge: bool = True
     scan_interval_seconds: float = 20.0
     position_check_seconds: float = 4.0
     db_path: str = "memebot.db"

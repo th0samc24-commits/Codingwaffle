@@ -26,6 +26,13 @@ What changed as a result:
 4. All open positions are priced with **one batched request** (it was one quote each), checked every 4s, and re-checked *during* slow scans. Before, a scan could leave positions unwatched for ~2 minutes.
 5. Expensive honeypot checks run only on the best 5 candidates per scan. `MAX_TRADES_PER_DAY` is down from 150 to 60, because every trade pays ~2.5%.
 
+**Second session (evening, measured costs on 150+ coins):**
+* Round-trip cost depends mostly on **liquidity**: about 2.5% at $30k, about 1.4% at $300k, about 0.7% above that. Meteora-launched coins cost about 0.9% more than pump.fun ones.
+* Coins with **>$100k liquidity** lost about 1.3% per trade in *both* sessions, against about 3% for all coins and **13–18% for the original settings**. "Soon"-stage coins lost 5–10% per trade.
+* Defaults now target liquid, established graduated coins (`MIN_LIQUIDITY_USD=100000`, no 48h age cap, mcap up to $50M). The learner predicts the **price move**, and each buy is judged against **that coin's real quoted cost**.
+
+**Continuous research (on by default).** While it runs, the bot records the coins it scans, polls their prices every 30s, and measures real trading costs. Every 6 hours it refits the cost model, trains on 70% of the last 24h, replays itself on the unseen 30%, swaps in the new model, and sends you the verdict on Telegram. In **live** mode, `REQUIRE_PROVEN_EDGE=true` means it only opens trades while the latest research shows a profit **after fees on unseen data**. Paper mode trades regardless, to keep collecting evidence.
+
 **Do your own research loop.** Markets change, so re-run this regularly:
 
 ```bash
@@ -112,6 +119,7 @@ It restarts by itself after crashes and reboots, and picks up its open positions
 | `/settings` | Current key settings |
 | `/set trade_size_sol 0.05` | Change a setting live; saved across restarts |
 | `/learner` | What the model has learned |
+| `/research` | Retrain on recorded data now and get the verdict |
 
 Only messages from your own `TELEGRAM_CHAT_ID` are obeyed; anyone else who finds your bot is ignored. For safety, `DRY_RUN` and the wallet **can't** be changed from Telegram, and the daily loss limit can't be switched off.
 
