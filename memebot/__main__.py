@@ -4,6 +4,8 @@
     python -m memebot report        # today's results, recent trades and what the learner has learned
     python -m memebot sell-all      # emergency: close every open position now
     python -m memebot telegram-test # find your chat id / send a test alert
+    python -m memebot record --hours 6   # record live market data (no trading)
+    python -m memebot backtest           # test current .env settings on recorded data
 """
 from __future__ import annotations
 
@@ -24,9 +26,11 @@ from .notify import Notifier, find_chat_id
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="memebot")
-    ap.add_argument("command", choices=["run", "scan", "report", "sell-all", "telegram-test"])
+    ap.add_argument("command", choices=["run", "scan", "report", "sell-all", "telegram-test", "record", "backtest"])
     ap.add_argument("--env", default=".env")
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--hours", type=float, default=2.0, help="record: how long to record")
+    ap.add_argument("--data", default="market.db", help="record/backtest: market data file")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
@@ -35,6 +39,15 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.from_env(args.env)
     if args.command == "telegram-test":
         return telegram_test(cfg)
+    if args.command == "record":
+        from .recorder import Recorder
+        client = JupiterClient(cfg.jupiter_base_url, cfg.jupiter_api_key,
+                               requests_per_second=cfg.jupiter_requests_per_second)
+        Recorder(cfg, client, args.data).run(args.hours)
+        return 0
+    if args.command == "backtest":
+        from .backtest import main as bt_main
+        return bt_main(cfg, args.data)
     client = JupiterClient(cfg.jupiter_base_url, cfg.jupiter_api_key,
                            requests_per_second=cfg.jupiter_requests_per_second)
     db = DB(cfg.db_path)

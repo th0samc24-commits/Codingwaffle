@@ -104,11 +104,15 @@ class Bot:
                 log.warning("buy %s failed: %s", t.symbol, e)
                 continue
             sol_in = fill.in_amount / LAMPORTS_PER_SOL
+            try:
+                entry_price = self.client.prices_usd([t.mint]).get(t.mint) or t.usd_price
+            except JupiterError:
+                entry_price = t.usd_price
             self.db.open_trade(
                 mint=t.mint, symbol=t.symbol, stage=t.stage, launchpad=t.launchpad, dev=t.dev,
                 paper=int(self.ex.paper), sol_in=sol_in, token_amount=fill.out_amount,
                 token_amount_initial=fill.out_amount, peak_value_sol=sol_in, score=score,
-                features=f, buy_sig=fill.signature, sell_sigs="[]",
+                features=f, buy_sig=fill.signature, sell_sigs="[]", entry_price_usd=entry_price,
             )
             log.info("BUY  %-10s %-6s score=%.2f size=%.3f SOL mcap=$%s liq=$%s %s",
                      t.symbol, t.stage, score, sol_in, f"{t.mcap:,.0f}", f"{t.liquidity:,.0f}", detail)
@@ -162,18 +166,46 @@ class Bot:
                          + ("\nToken and dev blacklisted." if rugged or pnl_pct <= -50 else ""))
         self.learner.record_outcome(trade, pnl_pct, rugged)
 
+    def _marks(self, trades) -> dict[str, float]:
+        """One batched Price v3 call for every open position (instead of one quote each)."""
+        mints = [tr["mint"] for tr in trades if tr["entry_price_usd"]]
+        if not mints:
+            return {}
+        try:
+            return self.client.prices_usd(mints)
+        except JupiterError as e:
+            log.warning("price batch failed, falling back to quotes: %s", e)
+            return {}
+
+    def _position_value(self, tr, prices: dict[str, float]) -> float | None:
+        """Current value (SOL) of the tokens still held. Mid price if available, else a real sell quote."""
+        price = prices.get(tr["mint"])
+        if price and tr["entry_price_usd"]:
+            return tr["sol_in"] * price / tr["entry_price_usd"] * tr["token_amount"] / max(tr["token_amount_initial"], 1)
+        try:
+            value = self.ex.quote_sell(tr["mint"], tr["token_amount"]) / LAMPORTS_PER_SOL
+            self.quote_failures.pop(tr["id"], None)
+            return value
+        except JupiterError as e:
+            n = self.quote_failures[tr["id"]] = self.quote_failures.get(tr["id"], 0) + 1
+            log.warning("cannot price %s (%d/%d): %s", tr["symbol"], n, MAX_QUOTE_FAILURES, e)
+            if n >= MAX_QUOTE_FAILURES and not self._sell(tr, tr["token_amount"], "unpriceable", True):
+                self._close(tr, tr["sol_out"], "rug: no route to sell", rugged=True)
+            return None
+
     def manage_positions(self, force_reason: str | None = None) -> float:
-        """Check every open position against the exit rules. Returns total unrealised P&L in SOL."""
+        """Check every open position against the exit rules. Returns total unrealised P&L in SOL.
+        Triggers use the mid price relative to entry (same as the backtester); the actual sell
+        is always executed at a real Jupiter quote."""
         unrealised = 0.0
-        for tr in self.db.open_trades():
-            try:
-                value = self.ex.quote_sell(tr["mint"], tr["token_amount"]) / LAMPORTS_PER_SOL
-                self.quote_failures.pop(tr["id"], None)
-            except JupiterError as e:
-                n = self.quote_failures[tr["id"]] = self.quote_failures.get(tr["id"], 0) + 1
-                log.warning("cannot price %s (%d/%d): %s", tr["symbol"], n, MAX_QUOTE_FAILURES, e)
-                if n >= MAX_QUOTE_FAILURES and not self._sell(tr, tr["token_amount"], "unpriceable", True):
-                    self._close(tr, tr["sol_out"], "rug: no route to sell", rugged=True)
+        trades = self.db.open_trades()
+        prices = self._marks(trades) if not force_reason else {}
+        for tr in trades:
+            if force_reason:
+                self._sell(tr, tr["token_amount"], force_reason, True)
+                continue
+            value = self._position_value(tr, prices)
+            if value is None:
                 continue
             total = tr["sol_out"] + value
             pnl_pct = (total / tr["sol_in"] - 1) * 100
@@ -185,9 +217,7 @@ class Bot:
             age_min = (time.time() - tr["opened_at"]) / 60
             drawdown = (1 - mark / peak) * 100 if peak > 0 else 0
 
-            if force_reason:
-                self._sell(tr, tr["token_amount"], force_reason, True)
-            elif pnl_pct <= -self.cfg.stop_loss_pct:
+            if pnl_pct <= -self.cfg.stop_loss_pct:
                 self._sell(tr, tr["token_amount"], "stop_loss", True)
             elif not tr["took_profit"] and pnl_pct >= self.cfg.take_profit_pct:
                 frac = self.cfg.take_profit_sell_fraction

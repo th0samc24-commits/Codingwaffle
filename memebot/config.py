@@ -76,7 +76,7 @@ class Config:
     entry_score_threshold: float = 0.55
 
     scan_interval_seconds: float = 20.0
-    position_check_seconds: float = 10.0
+    position_check_seconds: float = 4.0
     db_path: str = "memebot.db"
 
     @classmethod

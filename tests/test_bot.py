@@ -42,7 +42,10 @@ class FakeJupiter:
     def search_tokens(self, mints): return [t for t in self.tokens if t["id"] in mints]
     def category_tokens(self, *a, **k): return []
     def shield(self, mints): return {}
-    def prices_usd(self, mints): return {SOL_MINT: 200.0}
+    def prices_usd(self, mints):
+        out = {m: self.price[m] * 1000 for m in mints if m in self.price and m not in self.dead}
+        out[SOL_MINT] = 200.0
+        return out
 
     def order(self, inp, out, amount, taker=None):
         if inp == SOL_MINT:
@@ -208,3 +211,17 @@ def test_notifier_posts_to_telegram(monkeypatch):
     n.close()
     assert sent == [("https://api.telegram.org/bot123:ABC/sendMessage",
                      {"chat_id": "999", "text": "hello", "disable_web_page_preview": True})]
+
+
+def test_backtest_exit_simulation():
+    from memebot.backtest import simulate_exit
+    cfg = Config(stop_loss_pct=20, take_profit_pct=40, take_profit_sell_fraction=0.5,
+                 trailing_stop_pct=20, max_hold_minutes=10)
+    t = [1, 30, 60, 90, 120, 150]
+    gross, why, _ = simulate_exit(cfg, t, [1, 1, 0.9, 0.79, 1, 1], 0)
+    assert why == "stop_loss" and abs(gross - 0.79) < 1e-9
+    gross, why, _ = simulate_exit(cfg, t, [1, 1, 1.5, 2.0, 1.55, 1], 0)
+    assert why == "trailing_stop" and abs(gross - (0.5 * 1.5 + 0.5 * 1.55)) < 1e-9
+    gross, why, _ = simulate_exit(cfg, t, [1, 1, 0, 0, 0, 0], 0)
+    assert why == "rug" and gross == 0
+    assert simulate_exit(cfg, [1, 30], [1, 1.1], 0) is None          # not enough data yet

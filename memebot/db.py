@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS trades (
     pnl_sol REAL, pnl_gbp REAL,
     score REAL,
     features TEXT,
-    buy_sig TEXT, sell_sigs TEXT
+    buy_sig TEXT, sell_sigs TEXT,
+    entry_price_usd REAL
 );
 CREATE TABLE IF NOT EXISTS blacklist (
     key TEXT PRIMARY KEY, kind TEXT, reason TEXT, at REAL
@@ -44,6 +45,9 @@ class DB:
         self.conn = sqlite3.connect(path)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(trades)")}
+        if "entry_price_usd" not in cols:   # migrate databases from older versions
+            self.conn.execute("ALTER TABLE trades ADD COLUMN entry_price_usd REAL")
         self.conn.commit()
 
     # ---- kv ----

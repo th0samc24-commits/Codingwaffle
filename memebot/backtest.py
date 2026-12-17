@@ -1,0 +1,210 @@
+"""Replays recorded market data (see recorder.py) through the bot's real filters, scoring,
+learner and exit rules, so settings can be compared on hundreds of trades instead of a few.
+
+Prices come from Price v3 polls (~every 30s), so intra-poll wicks are missed: stops fill at
+the first polled price past the level, which is roughly what a live bot polling quotes sees.
+"""
+from __future__ import annotations
+
+import bisect
+import json
+import random
+import sqlite3
+import statistics
+from dataclasses import dataclass, replace
+
+from .config import Config
+from .filters import features, hard_filter
+from .learner import Learner, bucket_keys
+from .scanner import Token
+
+DEFAULT_ROUNDTRIP_PCT = 3.0     # used when a snapshot has no measured round-trip cost
+NETWORK_FEE_PCT = 0.3           # priority fees etc. per round trip at ~0.1 SOL size
+REENTRY_COOLDOWN_S = 6 * 3600
+
+
+class _MemDB:
+    def get(self, key, default=None): return default
+    def put(self, key, value): pass
+    def blacklist(self, *a): pass
+
+
+@dataclass
+class Snap:
+    at: float
+    token: Token
+    roundtrip: float | None
+    times: list
+    prices: list
+
+
+@dataclass
+class Result:
+    trades: int
+    wins: int
+    pnl_pcts: list
+    exits: dict
+    by_stage: dict
+
+    @property
+    def total(self) -> float:          # sum of % returns = SOL P&L per 1 SOL position size... per trade unit
+        return sum(self.pnl_pcts)
+
+    @property
+    def avg(self) -> float:
+        return statistics.mean(self.pnl_pcts) if self.pnl_pcts else 0.0
+
+    @property
+    def win_rate(self) -> float:
+        return self.wins / self.trades if self.trades else 0.0
+
+    def line(self) -> str:
+        if not self.trades:
+            return "0 trades"
+        med = statistics.median(self.pnl_pcts)
+        return (f"{self.trades:4d} trades  win {self.win_rate:5.1%}  avg {self.avg:+6.2f}%  "
+                f"median {med:+6.2f}%  total {self.total:+8.1f}%  exits {self.exits}")
+
+
+def load(path: str, cfg: Config) -> tuple[list[Snap], float]:
+    conn = sqlite3.connect(path)
+    series: dict[str, tuple[list, list]] = {}
+    for mint, at, p in conn.execute("SELECT mint, at, usd_price FROM prices ORDER BY mint, at"):
+        ts, ps = series.setdefault(mint, ([], []))
+        ts.append(at)
+        ps.append(p)
+    last_at = conn.execute("SELECT MAX(at) FROM prices").fetchone()[0] or 0
+    snaps = []
+    for at, tok, rt in conn.execute("SELECT at, token, roundtrip_pct FROM snapshots ORDER BY at"):
+        d = json.loads(tok)
+        t = Token(**d, raw={})
+        ts, ps = series.get(t.mint, ([], []))
+        snaps.append(Snap(at, t, rt, ts, ps))
+    return snaps, last_at
+
+
+def simulate_exit(cfg: Config, times: list, prices: list, start_at: float) -> tuple[float, str, float] | None:
+    """Return (gross multiple on the position, exit reason, exit time); None if not enough data."""
+    i = bisect.bisect_right(times, start_at)          # first poll strictly after the snapshot = entry
+    while i < len(prices) and prices[i] <= 0:
+        return 0.0, "rug", times[i]
+    if i >= len(prices) or times[i] - start_at > 90:
+        return None
+    entry_t, p0 = times[i], prices[i]
+    held, cash, peak_mark, took = 1.0, 0.0, 1.0, False
+    end_t = entry_t + cfg.max_hold_minutes * 60
+    for t, p in zip(times[i + 1:], prices[i + 1:]):
+        r = p / p0
+        if p <= 0:
+            return cash, "rug", t
+        total = cash + held * r
+        peak_mark = max(peak_mark, r)
+        if total - 1 <= -cfg.stop_loss_pct / 100:
+            return total, "stop_loss", t
+        if not took and r - 1 >= cfg.take_profit_pct / 100:
+            sell = held * cfg.take_profit_sell_fraction
+            cash += sell * r
+            held -= sell
+            took = True
+            if held <= 1e-9:
+                return cash, "take_profit", t
+            continue
+        if took and (1 - r / peak_mark) * 100 >= cfg.trailing_stop_pct:
+            return total, "trailing_stop", t
+        if t >= end_t:
+            return total, "time_stop", t
+    return None  # ran out of recorded data before the position would close
+
+
+def run(cfg: Config, snaps: list[Snap], last_at: float, learn: bool = True) -> Result:
+    learner = Learner(_MemDB())
+    open_until: list[float] = []
+    last_entry: dict[str, float] = {}
+    pending: list[tuple[float, dict, float, str, str]] = []   # (exit_at, features, pnl, stage, lp) for learning
+    res = Result(0, 0, [], {}, {})
+    for s in snaps:
+        t = s.token
+        if s.at + cfg.max_hold_minutes * 60 + 120 > last_at:
+            break
+        # learner only sees trades that have finished by now
+        if learn:
+            done = [p for p in pending if p[0] <= s.at]
+            pending = [p for p in pending if p[0] > s.at]
+            for _, f, pnl, st, lp in done:
+                learner.learn(f, pnl, bucket_keys(st, lp))
+        open_until = [u for u in open_until if u > s.at]
+        if t.stage not in cfg.scan_stages or len(open_until) >= cfg.max_open_positions:
+            continue
+        if s.at - last_entry.get(t.mint, -1e12) < REENTRY_COOLDOWN_S:
+            continue
+        if hard_filter(t, cfg):
+            continue
+        f = features(t)
+        if learner.score(f, bucket_keys(t.stage, t.launchpad)) < cfg.entry_score_threshold:
+            continue
+        cost = s.roundtrip if s.roundtrip is not None else DEFAULT_ROUNDTRIP_PCT
+        if cost > cfg.max_roundtrip_loss_pct:
+            continue
+        sim = simulate_exit(cfg, s.times, s.prices, s.at)
+        if sim is None:
+            continue
+        gross, reason, exit_at = sim
+        pnl = (gross * (1 - (cost + NETWORK_FEE_PCT) / 100) - 1) * 100
+        last_entry[t.mint] = s.at
+        open_until.append(exit_at)
+        pending.append((exit_at, f, pnl, t.stage, t.launchpad))
+        res.trades += 1
+        res.wins += pnl > 0
+        res.pnl_pcts.append(pnl)
+        res.exits[reason] = res.exits.get(reason, 0) + 1
+        st = res.by_stage.setdefault(t.stage, [0, 0.0])
+        st[0] += 1
+        st[1] += pnl
+    return res
+
+
+SEARCH_SPACE = {
+    "stop_loss_pct": [8, 12, 15, 20, 25, 35],
+    "take_profit_pct": [10, 15, 20, 30, 40, 60, 100],
+    "take_profit_sell_fraction": [0.3, 0.5, 0.75, 1.0],
+    "trailing_stop_pct": [8, 12, 15, 20, 30],
+    "max_hold_minutes": [5, 10, 15, 25, 45, 60],
+    "entry_score_threshold": [0.4, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75],
+    "min_buy_sell_ratio_5m": [0.8, 1.0, 1.05, 1.2, 1.5],
+    "min_traders_5m": [5, 10, 25, 50, 100],
+    "min_liquidity_usd": [5_000, 10_000, 15_000, 30_000, 60_000],
+    "min_holders": [50, 150, 300, 1000],
+    "min_organic_score": [0, 20, 40, 60],
+    "max_top10_holder_pct": [25, 35, 50],
+    "max_age_hours": [2, 6, 24, 48, 24 * 30],
+    "max_mcap_usd": [500_000, 2_000_000, 5_000_000, 50_000_000],
+    "scan_stages": [("soon", "bonded"), ("bonded",), ("soon",)],
+}
+
+
+def search(cfg: Config, snaps: list[Snap], last_at: float, n: int = 1500, seed: int = 7, min_trades: int = 15):
+    """Random search on the first ~60% of the data, validated on the rest."""
+    split_at = snaps[int(len(snaps) * 0.6)].at if snaps else 0
+    train = [s for s in snaps if s.at < split_at]
+    test = [s for s in snaps if s.at >= split_at]
+    rng = random.Random(seed)
+    scored = []
+    for _ in range(n):
+        c = replace(cfg, **{k: rng.choice(v) for k, v in SEARCH_SPACE.items()})
+        r = run(c, train, split_at)
+        if r.trades >= min_trades:
+            # reward consistency: avg return, shrunk for small samples
+            scored.append((r.avg * (r.trades / (r.trades + 20)), c, r))
+    scored.sort(key=lambda x: -x[0])
+    return scored, train, test, split_at
+
+
+def main(cfg: Config, path: str) -> int:
+    snaps, last_at = load(path, cfg)
+    if not snaps:
+        print("no data - run `python -m memebot record` first")
+        return 1
+    hours = (last_at - snaps[0].at) / 3600
+    print(f"{len(snaps)} snapshots of {len({s.token.mint for s in snaps})} tokens over {hours:.1f}h")
+    print("current settings:", run(cfg, snaps, last_at).line())
+    return 0
