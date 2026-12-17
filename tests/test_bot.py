@@ -1,0 +1,179 @@
+import base64
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from memebot.bot import Bot
+from memebot.config import SOL_MINT, Config
+from memebot.db import DB
+from memebot.executor import PaperExecutor
+from memebot.filters import features, hard_filter
+from memebot.jupiter import JupiterError
+from memebot.learner import Learner
+from memebot.scanner import Token
+
+
+def raw_token(mint, **over):
+    now = datetime.now(timezone.utc)
+    d = {
+        "id": mint, "symbol": mint.upper()[:6], "name": mint, "decimals": 6, "dev": f"dev_{mint}",
+        "usdPrice": 0.001, "liquidity": 60_000, "mcap": 400_000, "holderCount": 900,
+        "organicScore": 70, "launchpad": "pump.fun", "graduatedPool": "pool1",
+        "graduatedAt": now.isoformat(), "firstPool": {"createdAt": (now - timedelta(minutes=90)).isoformat()},
+        "audit": {"mintAuthorityDisabled": True, "freezeAuthorityDisabled": True,
+                  "topHoldersPercentage": 18, "devBalancePercentage": 1},
+        "stats5m": {"buyVolume": 30_000, "sellVolume": 18_000, "numTraders": 140, "numNetBuyers": 25,
+                    "priceChange": 12},
+        "stats1h": {"priceChange": 60},
+    }
+    d.update(over)
+    return d
+
+
+class FakeJupiter:
+    """Prices tokens in lamports-per-raw-unit; tests move `price` to simulate pumps and dumps."""
+
+    def __init__(self, tokens):
+        self.tokens = tokens
+        self.price = {t["id"]: 1e-3 for t in tokens}   # lamports per raw token unit
+        self.dead = set()
+
+    def recent_tokens(self): return self.tokens
+    def search_tokens(self, mints): return [t for t in self.tokens if t["id"] in mints]
+    def category_tokens(self, *a, **k): return []
+    def shield(self, mints): return {}
+    def prices_usd(self, mints): return {SOL_MINT: 200.0}
+
+    def order(self, inp, out, amount, taker=None):
+        if inp == SOL_MINT:
+            return {"outAmount": str(int(amount / self.price[out] * 0.995))}
+        if inp in self.dead:
+            raise JupiterError("no route")
+        return {"outAmount": str(int(amount * self.price[inp] * 0.995))}
+
+
+def make(tmp_path, tokens, **cfg_over):
+    cfg = Config(db_path=str(tmp_path / "t.db"), min_age_minutes=0, **cfg_over)
+    client = FakeJupiter(tokens)
+    db = DB(cfg.db_path)
+    return Bot(cfg, client, db, PaperExecutor(client, db, cfg)), client, db
+
+
+def test_scanner_classifies_soon_and_bonded():
+    cfg = Config()
+    bonded = Token.from_api(raw_token("a"), cfg)
+    soon = Token.from_api(raw_token("b", graduatedPool=None, graduatedAt=None, bondingCurve=85), cfg)
+    early = Token.from_api(raw_token("c", graduatedPool=None, graduatedAt=None, bondingCurve=20), cfg)
+    assert (bonded.stage, soon.stage, early.stage) == ("bonded", "soon", "new")
+    est = Token.from_api(raw_token("d", launchpad=None, graduatedPool=None, graduatedAt=None), cfg)
+    assert est.stage == "other"   # e.g. JUP/RAY: not a launchpad meme
+
+
+def test_pump_bonding_progress_estimate():
+    from memebot.scanner import bonding_progress
+    cfg = Config()
+    sol = 100.0
+    assert bonding_progress("pump.fun", 28 * sol, sol, cfg) < 1       # fresh launch ~28 SOL mcap
+    assert 99 < bonding_progress("pump.fun", 410 * sol, sol, cfg) < 101  # graduation ~410 SOL mcap
+    assert bonding_progress("met-dbc", 30_000, sol, cfg) == 50
+
+
+def test_hard_filter_rejects_rug_signals():
+    cfg = Config(min_age_minutes=0)
+    good = Token.from_api(raw_token("good"), cfg)
+    assert hard_filter(good, cfg) == []
+    bad = Token.from_api(raw_token("bad", audit={"mintAuthorityDisabled": False, "freezeAuthorityDisabled": True,
+                                                  "topHoldersPercentage": 70}), cfg)
+    reasons = hard_filter(bad, cfg)
+    assert any("mint authority" in r for r in reasons) and any("top holders" in r for r in reasons)
+    assert hard_filter(good, cfg, [{"type": "NOT_SELLABLE"}])
+
+
+def test_full_cycle_take_profit_trailing_and_learning(tmp_path):
+    bot, fake, db = make(tmp_path, [raw_token("moon")])
+    bot.tick(do_scan=True)
+    assert len(db.open_trades()) == 1
+    fake.price["moon"] *= 1.6                      # +60% -> take profit on half
+    bot.tick(do_scan=False)
+    tr = db.open_trades()[0]
+    assert tr["took_profit"] == 1 and tr["sol_out"] > 0
+    fake.price["moon"] *= 1.5                      # new peak
+    bot.tick(do_scan=False)
+    fake.price["moon"] *= 0.7                      # -30% from peak -> trailing stop
+    bot.tick(do_scan=False)
+    assert not db.open_trades()
+    closed = db.closed_trades()
+    assert closed[0]["exit_reason"] == "trailing_stop" and closed[0]["pnl_sol"] > 0
+    assert Learner(db).n == 1
+
+
+def test_stop_loss_and_rug_blacklist(tmp_path):
+    bot, fake, db = make(tmp_path, [raw_token("rug")])
+    bot.tick(do_scan=True)
+    fake.dead.add("rug")                           # liquidity pulled, no sell route
+    for _ in range(3):
+        bot.tick(do_scan=False)
+    assert not db.open_trades()
+    assert db.is_blacklisted("rug") and db.is_blacklisted("dev_rug")
+    bot.tick(do_scan=True)                         # must not buy it again
+    assert not db.open_trades()
+
+
+def test_daily_loss_limit_halts_trading(tmp_path):
+    toks = [raw_token(f"t{i}") for i in range(6)]
+    bot, fake, db = make(tmp_path, toks, trade_size_sol=1.0, max_trade_pct_of_balance=100,
+                         daily_max_loss_gbp=50, paper_start_sol=10, max_open_positions=3)
+    bot.tick(do_scan=True)
+    assert len(db.open_trades()) == 3
+    for m in fake.price:
+        fake.price[m] *= 0.75                     # everything -25% -> stop losses
+    bot.tick(do_scan=True)
+    assert bot.halted_reason and "loss limit" in bot.halted_reason
+    assert not db.open_trades()
+
+
+def test_daily_target_stops_bot(tmp_path):
+    bot, fake, db = make(tmp_path, [raw_token("x")], daily_profit_target_gbp=5,
+                         take_profit_sell_fraction=1.0)
+    bot.tick(do_scan=True)
+    fake.price["x"] *= 2
+    bot.tick(do_scan=True)
+    assert bot.halted_reason and "target" in bot.halted_reason
+
+
+def test_honeypot_check_blocks_entry(tmp_path):
+    bot, fake, db = make(tmp_path, [raw_token("hp")])
+    real = fake.order
+    fake.order = lambda i, o, a, taker=None: ({"outAmount": str(int(a * fake.price[i] * 0.5))}
+                                             if i != SOL_MINT else real(i, o, a))
+    bot.tick(do_scan=True)
+    assert not db.open_trades()
+
+
+def test_learner_lowers_score_for_losing_pattern(tmp_path):
+    db = DB(str(tmp_path / "l.db"))
+    lr = Learner(db)
+    f = features(Token.from_api(raw_token("z"), Config()))
+    before = lr.score(f, ["stage:bonded"])
+    for _ in range(30):
+        lr.learn(f, -20.0, ["stage:bonded"])
+    assert lr.score(f, ["stage:bonded"]) < before - 0.15
+
+
+def test_wallet_signing_roundtrip():
+    from solders.hash import Hash
+    from solders.keypair import Keypair
+    from solders.message import MessageV0
+    from solders.system_program import TransferParams, transfer
+    from solders.transaction import VersionedTransaction
+    import base58
+    from memebot.wallet import load_keypair, sign_transaction_b64
+
+    kp = Keypair()
+    assert load_keypair(base58.b58encode(bytes(kp)).decode()).pubkey() == kp.pubkey()
+    ix = transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=Keypair().pubkey(), lamports=1))
+    msg = MessageV0.try_compile(kp.pubkey(), [ix], [], Hash.default())
+    unsigned = VersionedTransaction.populate(msg, [Keypair().sign_message(b"")])  # placeholder sig
+    signed = VersionedTransaction.from_bytes(base64.b64decode(
+        sign_transaction_b64(base64.b64encode(bytes(unsigned)).decode(), kp)))
+    assert signed.verify_with_results() == [True]

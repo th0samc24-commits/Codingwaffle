@@ -1,0 +1,236 @@
+from __future__ import annotations
+
+import json
+import logging
+import time
+
+from .config import LAMPORTS_PER_SOL, Config
+from .db import DB, day_start_ts
+from .executor import BaseExecutor, SwapFailed
+from .filters import features, hard_filter
+from .jupiter import JupiterClient, JupiterError
+from .learner import Learner, bucket_keys
+from .risk import Risk
+from .scanner import Scanner, Token
+
+log = logging.getLogger("memebot")
+
+REENTRY_COOLDOWN_S = 6 * 3600
+MAX_QUOTE_FAILURES = 3
+
+
+class Bot:
+    def __init__(self, cfg: Config, client: JupiterClient, db: DB, executor: BaseExecutor):
+        self.cfg, self.client, self.db, self.ex = cfg, client, db, executor
+        self.scanner = Scanner(client, cfg)
+        self.learner = Learner(db)
+        self.risk = Risk(cfg, db, client, paper=executor.paper)
+        self.quote_failures: dict[int, int] = {}
+        self.halted_reason: str | None = None
+        self.halted_day: float = 0.0
+
+    # ------------------------------------------------------------------ entries
+    def find_entries(self) -> list[tuple[float, Token, dict]]:
+        held = {r["mint"] for r in self.db.open_trades()}
+        prelim: list[Token] = []
+        for t in self.scanner.scan():
+            if t.mint in held or self.db.recently_traded(t.mint, REENTRY_COOLDOWN_S):
+                continue
+            bl = self.db.is_blacklisted(t.mint, t.dev)
+            reasons = [bl] if bl else hard_filter(t, self.cfg)
+            if reasons:
+                self.db.log_rejection(t.mint, t.symbol, t.stage, reasons)
+                continue
+            prelim.append(t)
+        if not prelim:
+            return []
+        shield = self.client.shield([t.mint for t in prelim[:100]])
+        picks = []
+        for t in prelim:
+            reasons = hard_filter(t, self.cfg, shield.get(t.mint))
+            if reasons:
+                self.db.log_rejection(t.mint, t.symbol, t.stage, reasons)
+                continue
+            f = features(t)
+            score = self.learner.score(f, bucket_keys(t.stage, t.launchpad))
+            if score < self.cfg.entry_score_threshold:
+                self.db.log_rejection(t.mint, t.symbol, t.stage, [f"score {score:.2f} below threshold"])
+                continue
+            picks.append((score, t, f))
+        picks.sort(key=lambda x: -x[0])
+        return picks
+
+    def liquidity_check(self, mint: str, lamports: int) -> tuple[bool, str]:
+        """Price impact + honeypot test using real Jupiter quotes."""
+        try:
+            probe_in = max(lamports // 20, 1_000_000)
+            probe_out = self.ex.quote_buy(mint, probe_in)
+            full_out = self.ex.quote_buy(mint, lamports)
+            back = self.ex.quote_sell(mint, full_out)
+        except JupiterError as e:
+            return False, f"quote failed: {e}"
+        if probe_out <= 0 or full_out <= 0:
+            return False, "no route"
+        impact = (1 - (full_out / lamports) / (probe_out / probe_in)) * 100
+        roundtrip = (1 - back / lamports) * 100
+        if impact > self.cfg.max_price_impact_pct:
+            return False, f"price impact {impact:.1f}%"
+        if roundtrip > self.cfg.max_roundtrip_loss_pct:
+            return False, f"round-trip loss {roundtrip:.1f}% (possible honeypot / tax / thin pool)"
+        return True, f"impact {impact:.1f}% roundtrip {roundtrip:.1f}%"
+
+    def try_enter(self) -> None:
+        open_count = len(self.db.open_trades())
+        balance = self.ex.sol_balance()
+        ok, why = self.risk.can_open(open_count, balance)
+        if not ok:
+            log.debug("not opening: %s", why)
+            return
+        for score, t, f in self.find_entries():
+            ok, why = self.risk.can_open(len(self.db.open_trades()), self.ex.sol_balance())
+            if not ok:
+                break
+            lamports = self.risk.position_size_lamports(self.ex.sol_balance())
+            ok, detail = self.liquidity_check(t.mint, lamports)
+            if not ok:
+                self.db.log_rejection(t.mint, t.symbol, t.stage, [detail])
+                continue
+            try:
+                fill = self.ex.buy(t.mint, lamports)
+            except (SwapFailed, JupiterError) as e:
+                log.warning("buy %s failed: %s", t.symbol, e)
+                continue
+            sol_in = fill.in_amount / LAMPORTS_PER_SOL
+            self.db.open_trade(
+                mint=t.mint, symbol=t.symbol, stage=t.stage, launchpad=t.launchpad, dev=t.dev,
+                paper=int(self.ex.paper), sol_in=sol_in, token_amount=fill.out_amount,
+                token_amount_initial=fill.out_amount, peak_value_sol=sol_in, score=score,
+                features=f, buy_sig=fill.signature, sell_sigs="[]",
+            )
+            log.info("BUY  %-10s %-6s score=%.2f size=%.3f SOL mcap=$%s liq=$%s %s",
+                     t.symbol, t.stage, score, sol_in, f"{t.mcap:,.0f}", f"{t.liquidity:,.0f}", detail)
+
+    # ------------------------------------------------------------------ exits
+    def _sell(self, trade, amount: int, reason: str, final: bool) -> bool:
+        if not self.ex.paper:
+            actual = self.ex.token_balance(trade["mint"])
+            if actual is not None:
+                amount = min(amount, actual)
+        if amount <= 0:
+            self._close(trade, trade["sol_out"], reason + " (no tokens left)", rugged=False)
+            return True
+        try:
+            fill = self.ex.sell(trade["mint"], amount)
+        except (SwapFailed, JupiterError) as e:
+            log.error("SELL %s failed: %s", trade["symbol"], e)
+            return False
+        sol_out = trade["sol_out"] + fill.out_amount / LAMPORTS_PER_SOL
+        sigs = json.loads(trade["sell_sigs"] or "[]") + [fill.signature]
+        remaining = trade["token_amount"] - fill.in_amount
+        self.db.update_trade(trade["id"], sol_out=sol_out, token_amount=max(remaining, 0), sell_sigs=json.dumps(sigs))
+        if final or remaining <= 0:
+            self._close(self.db.conn.execute("SELECT * FROM trades WHERE id=?", (trade["id"],)).fetchone(),
+                        sol_out, reason, rugged=False)
+        else:
+            log.info("SELL %-10s partial (%s) +%.4f SOL", trade["symbol"], reason, fill.out_amount / LAMPORTS_PER_SOL)
+        return True
+
+    def _close(self, trade, sol_out: float, reason: str, rugged: bool) -> None:
+        pnl_sol = sol_out - trade["sol_in"]
+        pnl_pct = pnl_sol / trade["sol_in"] * 100
+        try:
+            pnl_gbp = pnl_sol * self.risk.sol_gbp()
+        except (JupiterError, KeyError):
+            pnl_gbp = None
+        self.db.update_trade(trade["id"], status="closed", closed_at=time.time(), exit_reason=reason,
+                             pnl_sol=pnl_sol, pnl_gbp=pnl_gbp, sol_out=sol_out)
+        self.quote_failures.pop(trade["id"], None)
+        log.info("EXIT %-10s %-14s pnl=%+.4f SOL (%+.1f%%) £%s", trade["symbol"], reason, pnl_sol, pnl_pct,
+                 f"{pnl_gbp:+,.2f}" if pnl_gbp is not None else "?")
+        self.learner.record_outcome(trade, pnl_pct, rugged)
+
+    def manage_positions(self, force_reason: str | None = None) -> float:
+        """Check every open position against the exit rules. Returns total unrealised P&L in SOL."""
+        unrealised = 0.0
+        for tr in self.db.open_trades():
+            try:
+                value = self.ex.quote_sell(tr["mint"], tr["token_amount"]) / LAMPORTS_PER_SOL
+                self.quote_failures.pop(tr["id"], None)
+            except JupiterError as e:
+                n = self.quote_failures[tr["id"]] = self.quote_failures.get(tr["id"], 0) + 1
+                log.warning("cannot price %s (%d/%d): %s", tr["symbol"], n, MAX_QUOTE_FAILURES, e)
+                if n >= MAX_QUOTE_FAILURES and not self._sell(tr, tr["token_amount"], "unpriceable", True):
+                    self._close(tr, tr["sol_out"], "rug: no route to sell", rugged=True)
+                continue
+            total = tr["sol_out"] + value
+            pnl_pct = (total / tr["sol_in"] - 1) * 100
+            # value of the full original bag at today's price: tracks price, unaffected by partial sells
+            mark = value * tr["token_amount_initial"] / max(tr["token_amount"], 1)
+            peak = max(tr["peak_value_sol"], mark)
+            if peak != tr["peak_value_sol"]:
+                self.db.update_trade(tr["id"], peak_value_sol=peak)
+            age_min = (time.time() - tr["opened_at"]) / 60
+            drawdown = (1 - mark / peak) * 100 if peak > 0 else 0
+
+            if force_reason:
+                self._sell(tr, tr["token_amount"], force_reason, True)
+            elif pnl_pct <= -self.cfg.stop_loss_pct:
+                self._sell(tr, tr["token_amount"], "stop_loss", True)
+            elif not tr["took_profit"] and pnl_pct >= self.cfg.take_profit_pct:
+                frac = self.cfg.take_profit_sell_fraction
+                amt = tr["token_amount"] if frac >= 1 else int(tr["token_amount"] * frac)
+                if self._sell(tr, amt, "take_profit", final=frac >= 1):
+                    self.db.update_trade(tr["id"], took_profit=1)
+            elif tr["took_profit"] and drawdown >= self.cfg.trailing_stop_pct:
+                self._sell(tr, tr["token_amount"], "trailing_stop", True)
+            elif age_min >= self.cfg.max_hold_minutes:
+                self._sell(tr, tr["token_amount"], "time_stop", True)
+            else:
+                unrealised += total - tr["sol_in"]
+        return unrealised
+
+    # ------------------------------------------------------------------ loop
+    def report(self) -> str:
+        today = self.db.closed_trades(since=day_start_ts(), paper=self.ex.paper)
+        wins = sum(1 for r in today if (r["pnl_sol"] or 0) > 0)
+        pnl_sol = sum(r["pnl_sol"] or 0 for r in today)
+        try:
+            gbp = f"£{pnl_sol * self.risk.sol_gbp():+,.2f}"
+        except (JupiterError, KeyError):
+            gbp = "£?"
+        return (f"[{'PAPER' if self.ex.paper else 'LIVE'}] today: {len(today)} closed, {wins} wins, "
+                f"pnl {pnl_sol:+.4f} SOL ({gbp}) | open {len(self.db.open_trades())} | "
+                f"balance {self.ex.sol_balance():.4f} SOL | target £{self.cfg.daily_profit_target_gbp:,.0f}")
+
+    def tick(self, do_scan: bool) -> None:
+        if self.halted_reason and day_start_ts() > self.halted_day:
+            log.info("new day - resuming trading")
+            self.halted_reason = None
+        unrealised = self.manage_positions()
+        reason = self.risk.day_status(unrealised)
+        if reason and not self.halted_reason:
+            self.halted_reason, self.halted_day = reason, day_start_ts()
+            log.warning("STOPPING FOR TODAY: %s - closing all positions", reason)
+            self.manage_positions(force_reason="day_stop")
+            log.info(self.report())
+        if do_scan and not self.halted_reason:
+            self.try_enter()
+
+    def run(self) -> None:
+        log.info("starting in %s mode", "PAPER" if self.ex.paper else "LIVE")
+        last_scan = last_report = 0.0
+        while True:
+            now = time.time()
+            do_scan = now - last_scan >= self.cfg.scan_interval_seconds
+            try:
+                self.tick(do_scan)
+            except JupiterError as e:
+                log.warning("tick error: %s", e)
+            except Exception:
+                log.exception("unexpected error")
+            if do_scan:
+                last_scan = now
+            if now - last_report >= 300:
+                log.info(self.report())
+                last_report = now
+            time.sleep(self.cfg.position_check_seconds)

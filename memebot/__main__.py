@@ -1,0 +1,77 @@
+"""Usage:
+    python -m memebot run           # start the bot (paper mode unless DRY_RUN=false)
+    python -m memebot scan          # one scan: show what passes / fails the filters, no trading
+    python -m memebot report        # today's results, recent trades and what the learner has learned
+    python -m memebot sell-all      # emergency: close every open position now
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from datetime import datetime
+
+from .bot import Bot
+from .config import Config
+from .db import DB
+from .executor import LiveExecutor, PaperExecutor
+from .filters import features, hard_filter
+from .jupiter import JupiterClient
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="memebot")
+    ap.add_argument("command", choices=["run", "scan", "report", "sell-all"])
+    ap.add_argument("--env", default=".env")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
+    cfg = Config.from_env(args.env)
+    client = JupiterClient(cfg.jupiter_base_url, cfg.jupiter_api_key,
+                           requests_per_second=cfg.jupiter_requests_per_second)
+    db = DB(cfg.db_path)
+    ex = PaperExecutor(client, db, cfg) if cfg.dry_run else LiveExecutor(client, cfg.wallet_private_key)
+    bot = Bot(cfg, client, db, ex)
+
+    if args.command == "run":
+        if not cfg.dry_run:
+            print(f"LIVE TRADING with wallet {ex.address}. Real money. Ctrl+C to stop.", file=sys.stderr)
+        try:
+            bot.run()
+        except KeyboardInterrupt:
+            print("\nstopped. open positions are kept and will be managed on next start "
+                  "(or run `python -m memebot sell-all`).")
+    elif args.command == "scan":
+        tokens = bot.scanner.scan()
+        print(f"{len(tokens)} tokens in stages {cfg.scan_stages}")
+        for t in sorted(tokens, key=lambda t: -t.liquidity):
+            reasons = hard_filter(t, cfg)
+            score = bot.learner.score(features(t), [f"stage:{t.stage}"])
+            mark = "PASS" if not reasons and score >= cfg.entry_score_threshold else "skip"
+            print(f"{mark} {t.symbol:<10} {t.stage:<6} mcap=${t.mcap:>11,.0f} liq=${t.liquidity:>9,.0f} "
+                  f"holders={t.holders:<5} organic={t.organic_score:>3.0f} score={score:.2f}  "
+                  f"{'; '.join(reasons[:3])}")
+    elif args.command == "report":
+        print(bot.report())
+        print("\nlast 15 closed trades:")
+        for r in db.closed_trades(paper=ex.paper)[-15:]:
+            ts = datetime.fromtimestamp(r["closed_at"]).strftime("%m-%d %H:%M")
+            pct = (r["pnl_sol"] / r["sol_in"] * 100) if r["sol_in"] else 0
+            print(f"  {ts} {r['symbol']:<10} {r['stage']:<6} {r['exit_reason']:<14} {pct:+7.1f}%  "
+                  f"£{(r['pnl_gbp'] or 0):+,.2f}")
+        print("\nlearner:", json.dumps(bot.learner.summary(), indent=2))
+        bl = db.conn.execute("SELECT COUNT(*) c FROM blacklist").fetchone()["c"]
+        print(f"blacklisted tokens/devs: {bl}")
+    elif args.command == "sell-all":
+        bot.manage_positions(force_reason="manual_sell_all")
+        print(bot.report())
+    client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
