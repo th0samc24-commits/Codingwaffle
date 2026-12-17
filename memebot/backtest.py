@@ -203,6 +203,8 @@ def search(cfg: Config, snaps: list[Snap], last_at: float, n: int = 1500, seed: 
 
 
 def main(cfg: Config, path: str, mode: str = "backtest", db_path: str | None = None) -> int:
+    import logging
+    logging.getLogger("memebot.learner").setLevel(logging.WARNING)   # thousands of simulated trades
     snaps, last_at = load(path, cfg)
     if not snaps:
         print("no data - run `python -m memebot record` first")
