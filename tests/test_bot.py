@@ -17,7 +17,7 @@ def raw_token(mint, **over):
     now = datetime.now(timezone.utc)
     d = {
         "id": mint, "symbol": mint.upper()[:6], "name": mint, "decimals": 6, "dev": f"dev_{mint}",
-        "usdPrice": 0.001, "liquidity": 60_000, "mcap": 400_000, "holderCount": 900,
+        "usdPrice": 0.001, "liquidity": 150_000, "mcap": 400_000, "holderCount": 900,
         "organicScore": 70, "launchpad": "pump.fun", "graduatedPool": "pool1",
         "graduatedAt": now.isoformat(), "firstPool": {"createdAt": (now - timedelta(minutes=90)).isoformat()},
         "audit": {"mintAuthorityDisabled": True, "freezeAuthorityDisabled": True,
