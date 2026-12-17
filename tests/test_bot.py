@@ -278,3 +278,21 @@ def test_control_ignores_strangers(monkeypatch):
         if got:
             break
     assert got == [("set", ["trade_size_sol", "0.2"])]      # the stranger's /sellall was dropped
+
+
+def test_cost_model_fit_and_estimate():
+    from memebot.backtest import Snap, fit_cost_model
+    from memebot.filters import estimated_roundtrip_pct, set_cost_model, COST_MODEL
+    saved = dict(COST_MODEL)
+    cfg = Config()
+    snaps = []
+    for liq, lp, cost in [(5e3, "pump.fun", 3.0), (3e4, "pump.fun", 2.0), (3e5, "pump.fun", 1.0)] * 10:
+        t = Token.from_api(raw_token("c", liquidity=liq, launchpad=lp), cfg)
+        snaps.append(Snap(0, t, cost, [], []))
+    m = fit_cost_model(snaps)
+    assert m["b"] < -0.9            # more liquidity -> cheaper
+    set_cost_model(m)
+    cheap = Token.from_api(raw_token("d", liquidity=3e5), cfg)
+    dear = Token.from_api(raw_token("e", liquidity=5e3), cfg)
+    assert estimated_roundtrip_pct(cheap) < 1.5 < estimated_roundtrip_pct(dear)
+    set_cost_model(saved)

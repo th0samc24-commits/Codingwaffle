@@ -74,7 +74,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{len(tokens)} tokens in stages {cfg.scan_stages}")
         for t in sorted(tokens, key=lambda t: -t.liquidity):
             reasons = hard_filter(t, cfg)
-            score = bot.learner.score(features(t), [f"stage:{t.stage}"])
+            from .filters import NETWORK_FEE_PCT, estimated_roundtrip_pct
+            score = bot.learner.score(features(t), [f"stage:{t.stage}"]) - estimated_roundtrip_pct(t) - NETWORK_FEE_PCT
             mark = "PASS" if not reasons and score >= cfg.min_expected_pnl_pct else "skip"
             print(f"{mark} {t.symbol:<10} {t.stage:<6} mcap=${t.mcap:>11,.0f} liq=${t.liquidity:>9,.0f} "
                   f"holders={t.holders:<5} organic={t.organic_score:>3.0f} exp={score:+5.1f}%  "

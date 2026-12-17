@@ -15,12 +15,10 @@ import statistics
 from dataclasses import dataclass, replace
 
 from .config import Config
-from .filters import features, hard_filter
+from .filters import NETWORK_FEE_PCT, estimated_roundtrip_pct, features, hard_filter, set_cost_model
 from .learner import Learner, bucket_keys
 from .scanner import Token
 
-DEFAULT_ROUNDTRIP_PCT = 3.0     # used when a snapshot has no measured round-trip cost
-NETWORK_FEE_PCT = 0.3           # priority fees etc. per round trip at ~0.1 SOL size
 REENTRY_COOLDOWN_S = 6 * 3600
 
 
@@ -141,10 +139,9 @@ def run(cfg: Config, snaps: list[Snap], last_at: float, learn: bool = True, stat
         if hard_filter(t, cfg):
             continue
         f = features(t)
-        if learner.score(f, bucket_keys(t.stage, t.launchpad)) < cfg.min_expected_pnl_pct:
-            continue
-        cost = s.roundtrip if s.roundtrip is not None else DEFAULT_ROUNDTRIP_PCT
-        if cost > cfg.max_roundtrip_loss_pct:
+        move = learner.score(f, bucket_keys(t.stage, t.launchpad))
+        cost = s.roundtrip if s.roundtrip is not None else estimated_roundtrip_pct(t)
+        if cost > cfg.max_roundtrip_loss_pct or move - cost - NETWORK_FEE_PCT < cfg.min_expected_pnl_pct:
             continue
         sim = simulate_exit(cfg, s.times, s.prices, s.at)
         if sim is None:
@@ -153,7 +150,7 @@ def run(cfg: Config, snaps: list[Snap], last_at: float, learn: bool = True, stat
         pnl = (gross * (1 - (cost + NETWORK_FEE_PCT) / 100) - 1) * 100
         last_entry[t.mint] = s.at
         open_until.append(exit_at)
-        pending.append((exit_at, f, pnl, t.stage, t.launchpad))
+        pending.append((exit_at, f, (gross - 1) * 100, t.stage, t.launchpad))   # learner learns the move
         res.trades += 1
         res.wins += pnl > 0
         res.pnl_pcts.append(pnl)
@@ -211,6 +208,11 @@ def main(cfg: Config, path: str, mode: str = "backtest", db_path: str | None = N
         return 1
     hours = (last_at - snaps[0].at) / 3600
     print(f"{len(snaps)} snapshots of {len({s.token.mint for s in snaps})} tokens over {hours:.1f}h")
+    cost_model = fit_cost_model(snaps)
+    if cost_model:
+        set_cost_model(cost_model)
+        print(f"cost model from {cost_model['n']} real quotes: {cost_model['a']:.2f}% "
+              f"{cost_model['b']:+.2f}%/10x liquidity, launchpad offsets {cost_model['lp']}")
     if mode == "backtest":
         print("current settings:", run(cfg, snaps, last_at).line())
         st = pretrain_state(cfg, snaps, last_at)
@@ -227,7 +229,10 @@ def main(cfg: Config, path: str, mode: str = "backtest", db_path: str | None = N
             print("not enough data to train (need more recorded hours)")
             return 1
         from .learner import STATE_KEY
-        DB(db_path or cfg.db_path).put(STATE_KEY, st)
+        db = DB(db_path or cfg.db_path)
+        db.put(STATE_KEY, st)
+        if cost_model:
+            db.put("cost_model", cost_model)
         print(f"learner pre-trained on {st['pretrained_on']} simulated trades and saved to {db_path or cfg.db_path}")
         print(f"baseline expectation {st['b']:+.2f}% per trade before features")
         print("weights:", {k: round(v, 2) for k, v in sorted(st["w"].items(), key=lambda kv: -abs(kv[1]))})
@@ -246,8 +251,31 @@ def main(cfg: Config, path: str, mode: str = "backtest", db_path: str | None = N
 
 
 # ---------------------------------------------------------------- pre-training the learner
-def labelled_samples(cfg: Config, snaps: list[Snap], last_at: float) -> list[tuple[Snap, dict, float]]:
-    """Every safe snapshot -> (features, net P&L % if the bot had bought it with cfg's exit rules)."""
+def fit_cost_model(snaps: list[Snap], shrink: float = 8.0) -> dict | None:
+    """Least squares on measured round trips: cost ~ a + b*(log10(liq)-4.5), plus shrunk launchpad offsets."""
+    pts = [(math.log10(max(s.token.liquidity, 1.0)) - 4.5, s.token.launchpad, s.roundtrip)
+           for s in snaps if s.roundtrip is not None and 0 <= s.roundtrip < 20]
+    if len(pts) < 20:
+        return None
+    lp_off: dict[str, float] = {}
+    for _ in range(5):   # alternate: fit line on offset-adjusted costs, then offsets on residuals
+        xs = [x for x, _, _ in pts]
+        ys = [c - lp_off.get(lp, 0.0) for x, lp, c in pts]
+        mx, my = statistics.mean(xs), statistics.mean(ys)
+        vx = sum((x - mx) ** 2 for x in xs) or 1e-9
+        b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / vx
+        a = my - b * mx
+        res: dict[str, list[float]] = {}
+        for x, lp, c in pts:
+            res.setdefault(lp, []).append(c - (a + b * x))
+        lp_off = {lp: sum(v) / (len(v) + shrink) for lp, v in res.items() if lp}
+    return {"a": round(a, 3), "b": round(b, 3), "lp": {k: round(v, 3) for k, v in lp_off.items() if abs(v) > 0.05},
+            "n": len(pts)}
+
+
+def labelled_samples(cfg: Config, snaps: list[Snap], last_at: float, gross: bool = False) -> list[tuple[Snap, dict, float]]:
+    """Every safe snapshot -> (features, P&L % if the bot had bought it with cfg's exit rules).
+    Net of costs by default; gross=True gives the price move alone (what the learner predicts)."""
     out = []
     for s in snaps:
         t = s.token
@@ -258,8 +286,9 @@ def labelled_samples(cfg: Config, snaps: list[Snap], last_at: float) -> list[tup
         sim = simulate_exit(cfg, s.times, s.prices, s.at)
         if sim is None:
             continue
-        cost = s.roundtrip if s.roundtrip is not None else DEFAULT_ROUNDTRIP_PCT
-        out.append((s, features(t), (sim[0] * (1 - (cost + NETWORK_FEE_PCT) / 100) - 1) * 100))
+        cost = s.roundtrip if s.roundtrip is not None else estimated_roundtrip_pct(t)
+        g = (sim[0] - 1) * 100
+        out.append((s, features(t), g if gross else (sim[0] * (1 - (cost + NETWORK_FEE_PCT) / 100) - 1) * 100))
     return out
 
 
@@ -285,7 +314,7 @@ def fit_linear(samples: list[tuple[dict, float]], prior_w: dict, prior_b: float,
 
 
 def pretrain_state(cfg: Config, snaps: list[Snap], last_at: float, trust: int = 150) -> dict | None:
-    samples = labelled_samples(cfg, snaps, last_at)
+    samples = labelled_samples(cfg, snaps, last_at, gross=True)
     if len(samples) < 50:
         return None
     from .filters import HEURISTIC_BIAS, HEURISTIC_WEIGHTS

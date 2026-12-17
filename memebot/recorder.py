@@ -72,7 +72,8 @@ class Recorder:
         for t in self.scanner.scan():
             if not basic_safe(t) or now - self.last_snap.get(t.mint, 0) < SNAPSHOT_EVERY_S:
                 continue
-            probe = not hard_filter(t, self.cfg) or (probes < RANDOM_COST_PROBES_PER_CYCLE and random.random() < 0.15)
+            chance = 0.5 if t.liquidity > 100_000 else 0.15      # liquid coins were under-sampled
+            probe = not hard_filter(t, self.cfg) or (probes < RANDOM_COST_PROBES_PER_CYCLE and random.random() < chance)
             rt = self.roundtrip_pct(t.mint) if probe else None
             probes += probe
             tok = {k: v for k, v in asdict(t).items() if k != "raw"}

@@ -1,4 +1,6 @@
-"""Learns from finished trades by predicting each trade's net profit %.
+"""Learns from finished trades by predicting each trade's price move % (before trading costs).
+The bot subtracts each coin's actual quoted round-trip cost before deciding to buy, so the
+decision is on expected profit after fees, and expensive-to-trade coins get skipped.
 
 Why profit and not "chance of winning": in recorded data, a win-probability model preferred
 wild coins that win often but lose more on average. Predicting the profit itself picked
@@ -18,11 +20,11 @@ import json
 import logging
 
 from .db import DB
-from .filters import HEURISTIC_BIAS, HEURISTIC_WEIGHTS
+from .filters import HEURISTIC_BIAS, HEURISTIC_WEIGHTS, NETWORK_FEE_PCT
 
 log = logging.getLogger(__name__)
 
-STATE_KEY = "learner_v2"
+STATE_KEY = "learner_v3"
 LR = 0.01
 L2 = 0.001
 CLIP = 30.0           # cap each trade's P&L when learning so one moonshot/rug doesn't dominate
@@ -62,7 +64,7 @@ class Learner:
         return adj
 
     def score(self, f: dict[str, float], bucket_keys: list[str]) -> float:
-        """Expected net P&L % of buying now."""
+        """Expected price move % (before costs) if bought now."""
         return self.predict(f) + self.bucket_adjust(bucket_keys)
 
     def learn(self, f: dict[str, float], pnl_pct: float, bucket_keys: list[str]) -> None:
@@ -83,8 +85,9 @@ class Learner:
     def record_outcome(self, trade, pnl_pct: float, rugged: bool) -> None:
         f = json.loads(trade["features"] or "{}")
         keys = bucket_keys(trade["stage"], trade["launchpad"])
+        cost = trade["roundtrip_pct"] if "roundtrip_pct" in trade.keys() and trade["roundtrip_pct"] is not None else 2.5
         if f:
-            self.learn(f, pnl_pct, keys)
+            self.learn(f, pnl_pct + cost + NETWORK_FEE_PCT, keys)   # learn the move, not the fees
         if rugged or pnl_pct <= -RUG_LOSS_PCT:
             reason = f"{trade['symbol']} lost {pnl_pct:.0f}%{' (unsellable)' if rugged else ''}"
             self.db.blacklist(trade["mint"], "token", reason)

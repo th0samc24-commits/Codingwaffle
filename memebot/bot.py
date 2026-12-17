@@ -7,7 +7,7 @@ import time
 from .config import LAMPORTS_PER_SOL, Config
 from .db import DB, day_start_ts
 from .executor import BaseExecutor, SwapFailed
-from .filters import features, hard_filter
+from .filters import NETWORK_FEE_PCT, estimated_roundtrip_pct, features, hard_filter, set_cost_model
 from .jupiter import JupiterClient, JupiterError
 from .learner import Learner, bucket_keys
 from .notify import COMMANDS, Notifier, TelegramControl
@@ -33,6 +33,7 @@ class Bot:
         self.cfg, self.client, self.db, self.ex = cfg, client, db, executor
         self.notify = notifier or Notifier()
         self.control: TelegramControl | None = None
+        set_cost_model(db.get("cost_model"))   # fitted by `memebot train`, else built-in defaults
         for k, v in (db.get("overrides") or {}).items():   # settings changed from the phone survive restarts
             if k in SETTABLE:
                 setattr(cfg, k, SETTABLE[k](v))
@@ -67,15 +68,17 @@ class Bot:
                 self.db.log_rejection(t.mint, t.symbol, t.stage, reasons)
                 continue
             f = features(t)
-            score = self.learner.score(f, bucket_keys(t.stage, t.launchpad))
-            if score < self.cfg.min_expected_pnl_pct:
-                self.db.log_rejection(t.mint, t.symbol, t.stage, [f"expected {score:+.1f}% below {self.cfg.min_expected_pnl_pct:+.1f}%"])
+            move = self.learner.score(f, bucket_keys(t.stage, t.launchpad))
+            net = move - estimated_roundtrip_pct(t) - NETWORK_FEE_PCT
+            if net < self.cfg.min_expected_pnl_pct:
+                self.db.log_rejection(t.mint, t.symbol, t.stage,
+                                      [f"expected {net:+.1f}% after fees, below {self.cfg.min_expected_pnl_pct:+.1f}%"])
                 continue
-            picks.append((score, t, f))
-        picks.sort(key=lambda x: -x[0])
+            picks.append((move, t, f))
+        picks.sort(key=lambda x: -(x[0] - estimated_roundtrip_pct(x[1])))
         return picks
 
-    def liquidity_check(self, mint: str, lamports: int) -> tuple[bool, str]:
+    def liquidity_check(self, mint: str, lamports: int) -> tuple[bool, str, float]:
         """Price impact + honeypot test using real Jupiter quotes."""
         try:
             probe_in = max(lamports // 20, 1_000_000)
@@ -83,16 +86,16 @@ class Bot:
             full_out = self.ex.quote_buy(mint, lamports)
             back = self.ex.quote_sell(mint, full_out)
         except JupiterError as e:
-            return False, f"quote failed: {e}"
+            return False, f"quote failed: {e}", 0.0
         if probe_out <= 0 or full_out <= 0:
-            return False, "no route"
+            return False, "no route", 0.0
         impact = (1 - (full_out / lamports) / (probe_out / probe_in)) * 100
         roundtrip = (1 - back / lamports) * 100
         if impact > self.cfg.max_price_impact_pct:
-            return False, f"price impact {impact:.1f}%"
+            return False, f"price impact {impact:.1f}%", roundtrip
         if roundtrip > self.cfg.max_roundtrip_loss_pct:
-            return False, f"round-trip loss {roundtrip:.1f}% (possible honeypot / tax / thin pool)"
-        return True, f"impact {impact:.1f}% roundtrip {roundtrip:.1f}%"
+            return False, f"round-trip loss {roundtrip:.1f}% (possible honeypot / tax / thin pool)", roundtrip
+        return True, f"impact {impact:.1f}% roundtrip {roundtrip:.1f}%", roundtrip
 
     @property
     def paused(self) -> bool:
@@ -115,9 +118,13 @@ class Bot:
             if not ok:
                 break
             lamports = self.risk.position_size_lamports(self.ex.sol_balance())
-            ok, detail = self.liquidity_check(t.mint, lamports)
+            ok, detail, roundtrip = self.liquidity_check(t.mint, lamports)
             if not ok:
                 self.db.log_rejection(t.mint, t.symbol, t.stage, [detail])
+                continue
+            net = score - roundtrip - NETWORK_FEE_PCT      # with this coin's real quoted cost
+            if net < self.cfg.min_expected_pnl_pct:
+                self.db.log_rejection(t.mint, t.symbol, t.stage, [f"too costly: {detail}, expected {net:+.1f}% net"])
                 continue
             try:
                 fill = self.ex.buy(t.mint, lamports)
@@ -133,11 +140,11 @@ class Bot:
                 mint=t.mint, symbol=t.symbol, stage=t.stage, launchpad=t.launchpad, dev=t.dev,
                 paper=int(self.ex.paper), sol_in=sol_in, token_amount=fill.out_amount,
                 token_amount_initial=fill.out_amount, peak_value_sol=sol_in, score=score,
-                features=f, buy_sig=fill.signature, sell_sigs="[]", entry_price_usd=entry_price,
+                features=f, buy_sig=fill.signature, sell_sigs="[]", entry_price_usd=entry_price, roundtrip_pct=roundtrip,
             )
-            log.info("BUY  %-10s %-6s exp=%+.1f%% size=%.3f SOL mcap=$%s liq=$%s %s",
-                     t.symbol, t.stage, score, sol_in, f"{t.mcap:,.0f}", f"{t.liquidity:,.0f}", detail)
-            self.notify.send(f"🟢 BUY {t.symbol} ({t.stage})\n{sol_in:.3f} SOL · expected {score:+.1f}%\n"
+            log.info("BUY  %-10s %-6s exp=%+.1f%% net size=%.3f SOL mcap=$%s liq=$%s %s",
+                     t.symbol, t.stage, net, sol_in, f"{t.mcap:,.0f}", f"{t.liquidity:,.0f}", detail)
+            self.notify.send(f"🟢 BUY {t.symbol} ({t.stage})\n{sol_in:.3f} SOL · expected {net:+.1f}% after fees\n"
                              f"mcap ${t.mcap:,.0f} · liq ${t.liquidity:,.0f}\n"
                              f"https://jup.ag/tokens/{t.mint}")
 

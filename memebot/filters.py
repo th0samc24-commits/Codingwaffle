@@ -93,9 +93,30 @@ HEURISTIC_WEIGHTS = {
     "dev_balance": 0.1, "buy_pressure": -0.1, "net_buyers": -0.5, "traders": -1.0,
     "momentum_5m": -0.9, "momentum_1h": 0.5, "age": 0.0, "stage_soon": 0.0, "stage_bonded": 0.0,
 }
-HEURISTIC_BIAS = -2.5
+HEURISTIC_BIAS = -0.5          # expected *price move* % before costs (recorded average was slightly negative)
+
+NETWORK_FEE_PCT = 0.3          # priority/signature fees per round trip at ~0.1 SOL size
+
+
+# Round-trip cost model: cost% = a + launchpad offset + b * (log10(liquidity) - 4.5), clipped.
+# Defaults from measured Jupiter Ultra quotes (Dec 2026); `memebot train` refits it from your recordings.
+COST_MODEL: dict = {"a": 2.3, "b": -1.2, "lp": {"met-dbc": 0.9}}
+
+
+def set_cost_model(model: dict | None) -> None:
+    if model:
+        COST_MODEL.clear()
+        COST_MODEL.update(model)
+
+
+def estimated_roundtrip_pct(t: Token) -> float:
+    """Expected buy+sell cost % (pool fees + Jupiter fee + impact) before a real quote is taken.
+    The real quote in liquidity_check replaces this for the final buy decision."""
+    x = math.log10(max(t.liquidity, 1.0)) - 4.5
+    c = COST_MODEL["a"] + COST_MODEL["lp"].get(t.launchpad, 0.0) + COST_MODEL["b"] * x
+    return max(0.4, min(8.0, c))
 
 
 def heuristic_score(f: dict[str, float]) -> float:
-    """Expected net P&L % under the prior."""
+    """Expected price move % (before costs) under the prior."""
     return HEURISTIC_BIAS + sum(HEURISTIC_WEIGHTS.get(k, 0.0) * v for k, v in f.items())
